@@ -1,5 +1,6 @@
 """Checks that XiaoZhi and the GUI share the same fail-closed data selector."""
 
+import asyncio
 import json
 import sys
 import tempfile
@@ -31,6 +32,28 @@ class HealthDemoIntegrationTests(unittest.TestCase):
             voice.announce_health_alert.assert_called_once()
             voice.spawn.assert_called_once()
             voice.spawn.call_args.args[0].close()
+        finally:
+            gui.health_panel_model._timer.stop()
+
+    def test_health_stop_bridge_targets_only_the_alerted_session(self):
+        app = QCoreApplication.instance() or QCoreApplication([])
+        self.assertIsNotNone(app)
+        gui = GuiDisplay()
+        voice = Mock(running=True, spawn=Mock())
+        try:
+            with patch("src.application.Application.get_instance", return_value=voice):
+                gui._on_health_stop_requested("session-a", "spo2_urgent")
+            voice.spawn.assert_called_once()
+            self.assertEqual(voice.spawn.call_args.args[1], "health:stop_massage")
+            voice.spawn.call_args.args[0].close()
+
+            runtime = Mock(stop=AsyncMock(return_value={"success": True, "message": "已停止"}))
+            with patch("src.mcp.tools.fairino_massage.runtime.get_runtime", return_value=runtime):
+                asyncio.run(gui._stop_massage_for_health_alert("session-a", "spo2_urgent"))
+            runtime.stop.assert_awaited_once_with(
+                control_source="health_alert:spo2_urgent",
+                expected_session_id="session-a",
+            )
         finally:
             gui.health_panel_model._timer.stop()
 

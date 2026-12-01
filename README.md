@@ -23,11 +23,28 @@ cd /path/to/massage
 ./massage stop
 ./massage calibrate
 ./massage force-monitor
+./massage bladder-check
+./massage shoulder-check-seated
 ./massage adjust-lines
 ./massage record-home
 ./massage home
 ./massage help
 ```
+
+`./massage bladder-check` 用 RealSense 自动识别医生贴的四条长条标签，并与四条检测经线
+逐一配对。右侧同时显示每条经线的三维平均误差、最大误差和累计均值（cm）。
+累计均值统计本次测量开始以来各条经线的全部有效帧，每 5 秒更新一次。浅黄线是标签中心线，
+画面最上方的检测线带有 10 个黄色采样点。暂无有效读数时显示 `—`。
+同一组累计均值每 5 秒自动追加一行到 `bladder_check_output/bladder_error_*.txt`。
+每次启动生成一个文件，列依次为测量时间（秒）、左内侧、右内侧、左外侧、右外侧（厘米）。
+期间一直未取得有效读数的经线记为 `N/A`。按 `q` 或 `Esc` 退出。
+
+`./massage shoulder-check-seated` 用相机检测坐姿高低肩。将相机放平并从正面拍摄，
+坐直时让双肩和双髋都进入画面。结果稳定后自动锁定，显示偏高的一侧和高度差占肩宽的百分比。
+按 `r` 重测，按 `q` 或 `Esc` 退出。侧卧检测使用 `./massage shoulder-check`。
+坐姿检测每次锁定时，都会把测量时间、识别结果、肩高差和锁定帧的检测耗时（毫秒）
+追加一行到 `recognition_timing/shoulder_seated.txt`。运行 `./massage shoulder-check-seated time`
+还可在窗口中查看每帧检测耗时。
 
 `./massage stop` 是软件停止命令，不是物理急停。机械臂实验期间必须保证操作员
 能够立即按下实体急停按钮。

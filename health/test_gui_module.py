@@ -12,6 +12,7 @@ from gui.model import BodyMetricsStore, HealthGuiModel
 from massage_profile import MassageRecommendationStore, recommendation_for_bmi
 from data_source import ActiveSource
 from scale_protocol import ScaleMeasurement
+from voice_assets import ALERT_SPEECH
 
 
 class BodyMetricsStoreTests(unittest.TestCase):
@@ -91,6 +92,7 @@ class HealthGuiModelTests(unittest.TestCase):
                 self.assertNotIn("停止按摩", model.alertMessage)
                 self.assertEqual(len(announcements), 1)
                 self.assertNotIn("按摩", announcements[0][0])
+                self.assertEqual(model.alertMessage, announcements[0][0])
                 model._timer.stop()
 
     def test_idle_heart_trend_does_not_offer_robot_force_control(self):
@@ -117,6 +119,7 @@ class HealthGuiModelTests(unittest.TestCase):
                 self.assertEqual(model.badgeColor, "#B76E00")
                 self.assertEqual(len(announcements), 1)
                 self.assertNotIn("按摩力度", announcements[0][0])
+                self.assertEqual(model.alertMessage, announcements[0][0])
                 model._timer.stop()
 
     @staticmethod
@@ -169,13 +172,47 @@ class HealthGuiModelTests(unittest.TestCase):
                             [(now - timedelta(seconds=seconds)).isoformat()],
                         )
                 announcements = []
+                stop_requests = []
                 model.alertRaised.connect(lambda speech, priority: announcements.append((speech, priority)))
+                model.stopMassageRequested.connect(lambda session, key: stop_requests.append((session, key)))
                 model.set_massage_session("session-1", True)
                 self.assertEqual(model.statusLabel, "数据正常")
                 self.assertIn("血氧持续低于95%", model.alertMessage)
                 self.assertEqual(len(announcements), 1)
+                self.assertEqual(model.alertMessage, announcements[0][0])
+                self.assertEqual(model.alertMessage, ALERT_SPEECH["spo2_watch"])
+                self.assertEqual(stop_requests, [("session-1", "spo2_watch")])
                 model.refresh()
                 self.assertEqual(len(announcements), 1)
+                self.assertEqual(stop_requests, [("session-1", "spo2_watch")])
+                model._timer.stop()
+
+    def test_alert_stops_only_the_active_massage_session(self):
+        app = QCoreApplication.instance() or QCoreApplication([])
+        self.assertIsNotNone(app)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "health_band.sqlite3"
+            self._database(database)
+            now = datetime.now(timezone.utc)
+            with patch.object(gui_model, "DATABASE_PATH", database), patch.object(gui_model, "BODY_METRICS_PATH", root / "body.json"), patch.object(gui_model, "SETTINGS_PATH", root / "settings.json"), patch.object(HealthGuiModel, "_receiver_status", return_value={"running": True, "text": "测试"}):
+                model = HealthGuiModel()
+                model._session_started = now - timedelta(minutes=1)
+                model._alert_started_at = model._session_started
+                requests = []
+                model.stopMassageRequested.connect(lambda session, key: requests.append((session, key)))
+                with sqlite3.connect(database) as connection:
+                    for seconds in (10, 5, 0):
+                        connection.execute("INSERT INTO health_band_samples VALUES (?, 75, 88, 36.5, 80)", [(now - timedelta(seconds=seconds)).isoformat()])
+                model.refresh()
+                self.assertEqual(requests, [])
+                model.set_massage_session("first", True)
+                self.assertEqual(requests, [("first", "spo2_urgent")])
+                model.refresh()
+                self.assertEqual(len(requests), 1)
+                model.set_massage_session("first", False)
+                model.set_massage_session("second", True)
+                self.assertEqual(requests[-1], ("second", "spo2_urgent"))
                 model._timer.stop()
 
     def test_invalid_later_sample_stays_visible_without_clearing_trend(self):

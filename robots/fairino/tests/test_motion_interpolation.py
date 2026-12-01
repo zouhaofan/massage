@@ -91,6 +91,53 @@ class MotionCompletionTests(unittest.TestCase):
         self.assertEqual(pose[0], 55.0)
         self.assertEqual(consumed["count"], 1)
 
+    def test_controller_tcp_pose_query_parses_direct_sdk_feedback(self):
+        proxy = ft.Ros2RobotProxy("test")
+        proxy._call = mock.Mock(return_value=(0, "0,1,2,3,4,5,6"))
+
+        self.assertEqual(proxy.get_controller_tcp_pose(), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        proxy._call.assert_called_once_with("ReadActualTCPPose()", raise_on_error=False)
+        proxy._call.return_value = (-1, "-1")
+        with self.assertRaisesRegex(RuntimeError, "控制器 TCP 位姿读取失败"):
+            proxy.get_controller_tcp_pose()
+
+    def test_interpolated_move_can_use_direct_controller_feedback(self):
+        proxy = ft.Ros2RobotProxy("test")
+        proxy._servo_interpolation_available = True
+        proxy.get_controller_tcp_pose = mock.Mock(side_effect=[
+            [0.0] * 6,
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ])
+        proxy._call = mock.Mock(return_value=(0, "0"))
+        proxy.spin_once = mock.Mock()
+        proxy.wait_motion_done = mock.Mock(return_value=False)
+
+        result = proxy.MoveCartInterpolated(
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], vel=3.0,
+            controller_feedback=True,
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(proxy.get_controller_tcp_pose.call_count, 2)
+        proxy.spin_once.assert_not_called()
+        proxy.wait_motion_done.assert_not_called()
+
+    def test_continuous_roufa_command_has_bounded_force_parameters(self):
+        robot = mock.Mock()
+        robot._call.return_value = (0, "0,1,0.2,3.5,0,0,-10,0,0,0")
+        controller = ft.Ros2ForceController(robot, target_force_n=10.0)
+
+        result = controller.continuous_roufa(
+            [1.0, 0.0, 0.0], [0.0, 0.0, 1.0],
+            4.0, 3.0, 2.5, -20.0, 15.0, 12.0, "test"
+        )
+
+        self.assertAlmostEqual(result["normal_correction_mm"], 0.2)
+        command = robot._call.call_args.args[0]
+        self.assertTrue(command.startswith("ServoCartForceRouFa("))
+        self.assertEqual(len(command.removeprefix("ServoCartForceRouFa(").rstrip(")").split(",")), 21)
+        self.assertIn(",12,", command)
+
     def test_force_close_check_uses_fresh_feedback(self):
         demo = object.__new__(ft.LastTimeRos2Demo)
         robot = types.SimpleNamespace(
@@ -410,6 +457,7 @@ class BackPostureProbeTests(unittest.TestCase):
 
         self.assertEqual([frame["index"] for frame in demo.massage_frames], [1])
         self.assertEqual(demo.massage_points_mm, [[2.0, 0.0, 0.0]])
+        self.assertEqual(demo._back_preflight_skipped_points, [1])
 
     def _back_entry_demo(self):
         demo = object.__new__(ft.LastTimeRos2Demo)
@@ -592,7 +640,21 @@ class LongTransitTests(unittest.TestCase):
         self.assertEqual(len(waypoints), 3)
         self.assertEqual([point[0] for point in waypoints], [40.0, 80.0, 120.0])
         self.assertAlmostEqual(waypoints[0][3], 179.0 + 2.0 / 3.0)
+        self.assertAlmostEqual(waypoints[1][3], -180.0 + 1.0 / 3.0)
         self.assertEqual(waypoints[-1][3], -179.0)
+
+    def test_back_high_entry_intermediate_angles_stay_in_controller_range(self):
+        start = [460.061371, 13.444064, 300.0, 91.377472, -50.641968, 80.411163]
+        high_entry = [531.427, -404.136, 300.0, -129.795, -70.699, -33.748]
+
+        waypoints = ft._linear_transit_waypoints(start, high_entry, 50.0)
+
+        self.assertEqual(len(waypoints), 9)
+        self.assertTrue(
+            all(-180.0 <= angle <= 180.0 for pose in waypoints for angle in pose[3:])
+        )
+        self.assertAlmostEqual(waypoints[5][3], -176.070757, places=3)
+        self.assertEqual(waypoints[-1], high_entry)
 
     def test_long_transit_prefers_one_native_continuous_move(self):
         calls = []

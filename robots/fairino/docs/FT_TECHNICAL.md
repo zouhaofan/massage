@@ -554,7 +554,7 @@ robots/fairino/ft_agent_state/current_control.json
   "target": "thigh_outerline",
   "hover_height_mm": 30.0,
   "force_target_n": 30.0,
-  "tool_tip_length_mm": 95.0,
+  "tool_tip_length_mm": 110.0,
   "pixels": [[...]],
   "points_mm": [[...]],
   "frames": [{ "...": "..." }],
@@ -613,6 +613,7 @@ robots/fairino/ft_agent_state/current_control.json
 ### 坐标和姿态
 
 - `LASTTIME_TOOL_TIP_LENGTH_MM`
+  - 新版按摩头默认 `110.0` mm；换回旧版按摩头时设为 `95.0` mm。
 - `FT_KEEP_CURRENT_ORIENTATION`
 - `THIGH_LOCAL_NORMAL_MAX_TILT_DEG`
 - `THIGH_AUTO_REACHABLE_ORIENTATION`

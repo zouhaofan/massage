@@ -19,7 +19,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 # ===== 用户常改：各部位/动作按摩力度，单位 N =====
 # 直接改下面的数字即可。
 BACK_MASSAGE_FORCE_N = "10.0"          # 背部膀胱经
-BACK_SHUN_JIN_FORCE_N = "2.0"          # 背部膀胱经顺筋
+BACK_SHUN_JIN_FORCE_N = "10.0"         # 背部膀胱经顺筋
 THIGH_OUTER_MASSAGE_FORCE_N = "5.0"    # 大腿外侧
 THIGH_INNER_MASSAGE_FORCE_N = "5.0"    # 大腿内侧
 
@@ -97,7 +97,7 @@ from lasttime import (
     _camera_origin_mm_from_matrix,
     _estimate_patch_plane_normal_camera,
     _fallback_tool_z_axis,
-    _smooth_unit_vectors,
+    _smooth_contact_normals,
     _transform_vector_camera_to_robot,
     _normalize_vec,
     _rpy_from_tool_z_vector,
@@ -282,7 +282,8 @@ FORCE_CONTACT_OFFSET_MM = float(
         "0.0",
     )
 )
-TOOL_TIP_LENGTH_MM = float(os.environ.get("LASTTIME_TOOL_TIP_LENGTH_MM", "95.0"))
+# 新版按摩头装配后比旧版长约 15 mm；旧版补偿为 95.0 mm。
+TOOL_TIP_LENGTH_MM = float(os.environ.get("LASTTIME_TOOL_TIP_LENGTH_MM", "110.0"))
 BACK_HOVER_HEIGHT_MM = float(os.environ.get("BACK_HOVER_HEIGHT_MM", BACK_HOVER_HEIGHT_DEFAULT_MM))
 BACK_POSTURE_SEED_ENABLE = os.environ.get(
     "BACK_POSTURE_SEED_ENABLE", "0"
@@ -326,6 +327,8 @@ BACK_TRAJECTORY_PROBE_VEL = max(
     float(os.environ.get("BACK_TRAJECTORY_PROBE_VEL", "10.0")),
 )
 BACK_MIN_DEPTH_RATIO = float(os.environ.get("BACK_MIN_DEPTH_RATIO", "0.50"))
+BACK_MIN_PATCH_DEPTH_PIXELS = 30  # valid pixels in the diagnostic 9 x 9 patch
+BACK_MAX_ADJACENT_NORMAL_DEG = 60.0
 BACK_TRAJECTORY_MAX_DEPTH_STD_MM = max(
     0.0,
     float(os.environ.get("BACK_TRAJECTORY_MAX_DEPTH_STD_MM", "25.0")),
@@ -858,6 +861,11 @@ def _interpolate_angle_deg(start, end, fraction):
     return float(start) + delta * float(fraction)
 
 
+def _normalize_angle_deg(angle):
+    """Keep equivalent Euler angles inside the controller's accepted range."""
+    return (float(angle) + 180.0) % 360.0 - 180.0
+
+
 def _interpolate_shun_frame(previous_frame, current_frame, fraction):
     fraction = max(0.0, min(1.0, float(fraction)))
     if fraction >= 1.0:
@@ -886,10 +894,10 @@ def _interpolate_shun_frame(previous_frame, current_frame, fraction):
 
     previous_pose = previous_frame["base_pose"]
     current_pose = current_frame["base_pose"]
-    frame["base_pose"] = [
-        _interpolate_angle_deg(previous_pose[i], current_pose[i], fraction)
-        for i in range(3)
-    ]
+    reference_rx = _interpolate_angle_deg(previous_pose[0], current_pose[0], fraction)
+    reference_rz = _interpolate_angle_deg(previous_pose[2], current_pose[2], fraction)
+    # Use the same tool axis for the TCP offset and the commanded orientation.
+    frame["base_pose"] = list(_rpy_from_tool_z_vector(tool_z, reference_rz, reference_rx))
     frame["index"] = current_frame.get("index", previous_frame.get("index", 0))
     frame["shun_interpolated"] = True
     frame["shun_interpolation_fraction"] = fraction
@@ -929,7 +937,9 @@ def _linear_transit_waypoints(start_pose, target_pose, max_step_mm):
             [
                 start[i] + (target[i] - start[i]) * fraction
                 if i < 3
-                else _interpolate_angle_deg(start[i], target[i], fraction)
+                else _normalize_angle_deg(
+                    _interpolate_angle_deg(start[i], target[i], fraction)
+                )
                 for i in range(6)
             ]
         )
@@ -1646,6 +1656,20 @@ class Ros2RobotProxy:
         self.wait_for_state(ROS2_STATE_WAIT_S, required=True)
         return _state_pose(self.latest_state)
 
+    def get_controller_tcp_pose(self):
+        """Synchronously read the TCP pose used by the servo command server."""
+        ret, response = self._call("ReadActualTCPPose()", raise_on_error=False)
+        parts = str(response).split(",")
+        if ret != 0 or len(parts) != 7:
+            raise RuntimeError(f"控制器 TCP 位姿读取失败: {response}")
+        try:
+            pose = [float(value) for value in parts[1:7]]
+        except ValueError as exc:
+            raise RuntimeError(f"控制器 TCP 位姿格式无效: {response}") from exc
+        if not all(math.isfinite(value) for value in pose):
+            raise RuntimeError(f"控制器 TCP 位姿包含无效数值: {response}")
+        return pose
+
     def get_fresh_actual_tcp_pose(self, timeout_sec=1.0):
         """Return TCP feedback sampled after this method was called.
 
@@ -1960,6 +1984,8 @@ class Ros2RobotProxy:
         tool=ROS2_TOOL,
         user=ROS2_USER,
         vel=MOVE_VEL_FAST,
+        controller_feedback=False,
+        retract_force_limits=None,
     ):
         """Move to the same Cartesian target through an internal timed servo stream.
 
@@ -1970,18 +1996,20 @@ class Ros2RobotProxy:
         if not self._servo_interpolation_available or int(tool) != 0 or int(user) != 0:
             return None
 
-        # Refresh the local state before deciding whether this short force-control
-        # move is eligible. The server obtains the authoritative start pose again.
-        self.spin_once(0.02)
-        start_pose = self.get_actual_tcp_pose()
+        # Rubbing requires the same controller pose used by the servo server.
+        # Other callers retain the state-topic path for compatibility.
+        if controller_feedback:
+            start_pose = self.get_controller_tcp_pose()
+        else:
+            self.spin_once(0.02)
+            start_pose = self.get_actual_tcp_pose()
         linear_distance_mm, orientation_distance_deg = _servo_interpolation_metrics(
             start_pose,
             desc_pos,
         )
-        if (
-            linear_distance_mm > ROS2_SERVO_MAX_DISTANCE_MM
-            or orientation_distance_deg > ROS2_SERVO_MAX_ORIENTATION_DEG
-        ):
+        distance_limit = 70.0 if retract_force_limits is not None else ROS2_SERVO_MAX_DISTANCE_MM
+        orientation_limit = 5.0 if retract_force_limits is not None else ROS2_SERVO_MAX_ORIENTATION_DEG
+        if linear_distance_mm > distance_limit or orientation_distance_deg > orientation_limit:
             return None
 
         speed_percent = _scaled_robot_motion_speed(vel)
@@ -2000,6 +2028,7 @@ class Ros2RobotProxy:
                 *desc_pos,
                 duration_s,
                 ROS2_SERVO_INTERPOLATION_HZ,
+                *(retract_force_limits or ()),
             ]
         ) + ")"
         ret, _ = self._call(
@@ -2009,22 +2038,38 @@ class Ros2RobotProxy:
         )
         state_sequence_after_call = self._state_sequence
         if ret == -1:
-            self._servo_interpolation_available = False
+            # The server also returns -1 for rejected parameters or a failed
+            # servo command. It does not prove that the command is unsupported.
+            # Keep the channel available so a guarded retract can still run.
             if not self._servo_interpolation_warning_reported:
                 print(
-                    "[Force] 控制服务不支持 ServoCartSmooth；本次进程停止重复探测，"
-                    "请重新构建并重启 ROS2 控制服务"
+                    "[Force] ServoCartSmooth 返回 -1；可能是目标超出服务端单段范围或"
+                    "伺服命令失败，请查看 ROS2 控制服务日志"
                 )
                 self._servo_interpolation_warning_reported = True
-        elif ret == 0 and not self.wait_motion_done(
-            timeout_sec=max(1.0, duration_s + 1.0),
-            target_pose=desc_pos,
-            after_state_sequence=state_sequence_after_call,
-            require_motion_done=False,
-            pose_tolerance_mm=position_tolerance_mm,
-            orientation_tolerance_deg=orientation_tolerance_deg,
-        ):
-            return -1001
+        elif ret == 0:
+            if controller_feedback:
+                deadline = time.monotonic() + max(1.0, duration_s + 1.0)
+                while True:
+                    actual_pose = self.get_controller_tcp_pose()
+                    position_error_mm, orientation_error_deg = _pose_distance(
+                        actual_pose, desc_pos
+                    )
+                    if (position_error_mm <= position_tolerance_mm
+                            and orientation_error_deg <= orientation_tolerance_deg):
+                        break
+                    if time.monotonic() >= deadline:
+                        return -1001
+                    time.sleep(0.05)
+            elif not self.wait_motion_done(
+                timeout_sec=max(1.0, duration_s + 1.0),
+                target_pose=desc_pos,
+                after_state_sequence=state_sequence_after_call,
+                require_motion_done=False,
+                pose_tolerance_mm=position_tolerance_mm,
+                orientation_tolerance_deg=orientation_tolerance_deg,
+            ):
+                return -1001
         return ret
 
     def CloseRPC(self):
@@ -2068,6 +2113,7 @@ class Ros2ForceController:
         self.config.guard_torque_limit = abs(FORCE_GUARD_TORQUE_LIMIT_NM)
         self._monitor_period = 1.0 / max(1.0, FORCE_MONITOR_HZ)
         self._continuous_fen_available = bool(FORCE_CONTINUOUS_FEN_ENABLE)
+        self.force_limit_observer = None
 
     def _cmd(self, name, *values):
         return f"{name}(" + ",".join(_fmt_value(v) for v in values) + ")"
@@ -2141,8 +2187,8 @@ class Ros2ForceController:
         if result is None:
             if ret == -1:
                 raise RuntimeError(
-                    f"{context}: 控制服务不支持连续伺服贴近，"
-                    "请重新构建并重启 ROS2 控制服务"
+                    f"{context}: 控制服务返回 -1；可能是命令不支持、参数超限或"
+                    "姿态表示越界，请检查控制服务日志"
                 )
             raise RuntimeError(f"{context}: 连续伺服贴近返回不可解析: {cmd_res}")
         if ret != 0:
@@ -2224,6 +2270,66 @@ class Ros2ForceController:
                 -2302: "切向力超过软件限位",
                 -2303: "力矩超过软件限位",
                 -2304: "连续分筋期间无法读取六维力",
+            }.get(ret, f"控制器/SDK 错误 {ret}")
+            data = result["force"]
+            raise RuntimeError(
+                f"{context}: {reason}; "
+                f"Fx={data[0]:.2f} Fy={data[1]:.2f} Fz={data[2]:.2f}N "
+                f"normal_correction={result['normal_correction_mm']:+.2f}mm"
+            )
+        return result
+
+    def continuous_roufa(
+        self,
+        long_axis_unit,
+        normal_axis_unit,
+        radius_long_mm,
+        radius_short_mm,
+        circle_s,
+        normal_min_correction_mm,
+        normal_max_correction_mm,
+        tangent_release_n,
+        context,
+        circle_count=1,
+    ):
+        """Run a force-guarded rubbing block in a single servo session."""
+        target_force_n = abs(float(self.target_force_n))
+        cmd = self._cmd(
+            "ServoCartForceRouFa",
+            *long_axis_unit,
+            *normal_axis_unit,
+            float(radius_long_mm),
+            float(radius_short_mm),
+            float(circle_s),
+            FORCE_CONTINUOUS_FEN_HZ,
+            FORCE_AXIS_SIGN,
+            target_force_n,
+            min(abs(float(FORCE_TARGET_TOL_N)), target_force_n * 0.5),
+            FORCE_CONTINUOUS_FEN_NORMAL_KP_MM_PER_N_S,
+            FORCE_CONTINUOUS_FEN_NORMAL_MAX_SPEED_MM_S,
+            float(normal_min_correction_mm),
+            float(normal_max_correction_mm),
+            FORCE_CONTINUOUS_FILTER_ALPHA,
+            self.config.software_force_limit,
+            min(float(self.tangential_force_limit), float(tangent_release_n)),
+            FORCE_SOFTWARE_TORQUE_LIMIT_NM,
+            *([circle_count] if circle_count > 1 else []),
+        )
+        ret, cmd_res = self.robot._call(
+            cmd,
+            timeout_sec=max(ROS2_CALL_TIMEOUT_S, circle_count * float(circle_s) + 6.0),
+            raise_on_error=False,
+        )
+        result = _parse_force_fen_response(cmd_res)
+        if result is None:
+            raise RuntimeError(f"{context}: 连续揉法返回不可解析: {cmd_res}")
+        if ret != 0 or result["status"] != 1:
+            reason = {
+                -2401: "法向力超过软件限位",
+                -2402: "切向力超过揉法停止阈值",
+                -2403: "力矩超过软件限位",
+                -2404: "连续揉法期间无法读取六维力",
+                -2405: "揉法接触力不足或丢失",
             }.get(ret, f"控制器/SDK 错误 {ret}")
             data = result["force"]
             raise RuntimeError(
@@ -2510,6 +2616,8 @@ class Ros2ForceController:
             self._stop_robot_motion("软件法向力限触发")
             self.stop("软件法向力限触发")
             self._stop_robot_motion("软件法向力限触发")
+            if self.force_limit_observer is not None:
+                self.force_limit_observer(data, -2201)
             raise RuntimeError(
                 f"{context}: 软件法向力限触发，"
                 f"Fx={data[0]:.2f} Fy={data[1]:.2f} Fz={data[2]:.2f}N "
@@ -2519,6 +2627,8 @@ class Ros2ForceController:
             self._stop_robot_motion("软件横向力限触发")
             self.stop("软件横向力限触发")
             self._stop_robot_motion("软件横向力限触发")
+            if self.force_limit_observer is not None:
+                self.force_limit_observer(data, -2202)
             raise RuntimeError(
                 f"{context}: 软件横向力限触发，"
                 f"Fx={data[0]:.2f} Fy={data[1]:.2f} Fz={data[2]:.2f}N "
@@ -2529,6 +2639,8 @@ class Ros2ForceController:
             self._stop_robot_motion("软件力矩限触发")
             self.stop("软件力矩限触发")
             self._stop_robot_motion("软件力矩限触发")
+            if self.force_limit_observer is not None:
+                self.force_limit_observer(data, -2203)
             raise RuntimeError(
                 f"{context}: 软件力矩限触发，"
                 f"Mx={data[3]:.3f} My={data[4]:.3f} Mz={data[5]:.3f}Nm"
@@ -2947,7 +3059,7 @@ class LastTimeRos2Demo(_SdkLastTimeDemo):
                 updated["visual_status"] = "depth"
         return updated
 
-    def _draw_detection_overlay(self, img, analysis):
+    def _draw_detection_overlay(self, img, analysis, *, displayed_sample_validity=None):
         if self.massage_target != "back":
             return super()._draw_detection_overlay(img, analysis)
 
@@ -2972,10 +3084,12 @@ class LastTimeRos2Demo(_SdkLastTimeDemo):
             sample_depths = [frame.get("depth_m") for frame in self.massage_frames]
         sample_pixels = sample_pixels or []
         sample_depths = sample_depths or [None] * len(sample_pixels)
-        for pt, depth_m in zip(sample_pixels, sample_depths):
+        if displayed_sample_validity is None:
+            displayed_sample_validity = [depth_m is not None for depth_m in sample_depths]
+        for pt, valid in zip(sample_pixels, displayed_sample_validity):
             if not (0 <= float(pt[0]) < img_display.shape[1] and 0 <= float(pt[1]) < img_display.shape[0]):
                 continue
-            color = (0, 255, 0) if depth_m is not None else (0, 0, 255)
+            color = (0, 255, 0) if valid else (0, 0, 255)
             cv2.circle(img_display, _pixel_pt(pt), 4, color, -1, cv2.LINE_AA)
 
         meta = analysis.get("back_line_meta") or {}
@@ -3071,6 +3185,11 @@ class LastTimeRos2Demo(_SdkLastTimeDemo):
                 reasons.append("深度无效")
 
             stats = frame.get("depth_patch_stats") or {}
+            count = stats.get("valid_count")
+            if count is not None and count < BACK_MIN_PATCH_DEPTH_PIXELS:
+                reasons.append(f"局部有效深度像素不足 {count}/81")
+            if (frame.get("normal_fit") or {}).get("source") == "fallback":
+                reasons.append("局部平面拟合失败")
             try:
                 std_mm = float(stats.get("std_mm"))
             except (TypeError, ValueError):
@@ -3123,6 +3242,8 @@ class LastTimeRos2Demo(_SdkLastTimeDemo):
             int(BACK_TRAJECTORY_MIN_POINTS),
             int(math.ceil(len(original_frames) * BACK_TRAJECTORY_MIN_RETAIN_RATIO)),
         )
+        for point_no, reasons in rejected:
+            print(f"[BackQuality] 丢弃点{point_no}: {', '.join(reasons)}")
         if len(kept_frames) < minimum_count:
             print(
                 "[BackQuality] 背部轨迹异常点过多，拒绝执行："
@@ -3131,9 +3252,18 @@ class LastTimeRos2Demo(_SdkLastTimeDemo):
             )
             return False
 
+        for index, (previous, current) in enumerate(zip(kept_frames, kept_frames[1:])):
+            if previous.get("tool_z_unit") is None or current.get("tool_z_unit") is None:
+                continue
+            angle = _angle_between_unit_vectors(previous["tool_z_unit"], current["tool_z_unit"])
+            if angle is None or not math.isfinite(angle) or angle > BACK_MAX_ADJACENT_NORMAL_DEG:
+                start_no = int(previous.get("index", index)) + 1
+                end_no = int(current.get("index", index + 1)) + 1
+                detail = f"{angle:.1f}°" if angle is not None else "无效"
+                print(f"[BackQuality] 点{start_no}→{end_no} 法向 {detail}，拒绝轨迹")
+                return False
+
         if rejected:
-            for point_no, reasons in rejected:
-                print(f"[BackQuality] 丢弃点{point_no}: {', '.join(reasons)}")
             print(
                 f"[BackQuality] 轨迹质量过滤完成：保留 {len(kept_frames)}/"
                 f"{len(original_frames)} 点，典型间距={median_gap_mm:.1f}mm，"
@@ -3355,6 +3485,7 @@ class LastTimeRos2Demo(_SdkLastTimeDemo):
 
     def _adjust_back_frames_for_reachability(self):
         """Drop points whose complete fixed-posture force envelope is unreachable."""
+        self._back_preflight_skipped_points = []
         if (
             self.massage_target != "back"
             or not BACK_POSTURE_SEED_ENABLE
@@ -3377,6 +3508,7 @@ class LastTimeRos2Demo(_SdkLastTimeDemo):
                 failed_points.append(point_no)
 
         if failed_points:
+            self._back_preflight_skipped_points = list(failed_points)
             print(f"[BackReach] 完整动作包络不可达点: {failed_points}")
             if not FT_CONTINUE_ON_POINT_ERROR:
                 return False
@@ -3550,14 +3682,12 @@ class LastTimeRos2Demo(_SdkLastTimeDemo):
             return 0.0, False
         data = self.force_controller.check_limits(context)
         tangent_n = math.hypot(float(data[0]), float(data[1]))
-        release_requested = (
-            FORCE_SHUN_TANGENTIAL_RELEASE_N > 0.0
-            and tangent_n >= FORCE_SHUN_TANGENTIAL_RELEASE_N
-        )
+        release_limit_n = self._current_force_target_n()
+        release_requested = tangent_n >= release_limit_n
         if release_requested:
             print(
                 f"[Force] {context}: 顺筋切向力达到卸力阈值 "
-                f"Ft={tangent_n:.2f}N >= {FORCE_SHUN_TANGENTIAL_RELEASE_N:.2f}N"
+                f"Ft={tangent_n:.2f}N >= {release_limit_n:.2f}N"
             )
         elif FORCE_SHUN_TANGENTIAL_WARN_N > 0.0 and tangent_n >= FORCE_SHUN_TANGENTIAL_WARN_N:
             print(
@@ -3582,13 +3712,27 @@ class LastTimeRos2Demo(_SdkLastTimeDemo):
             return release_offset, False
         if FORCE_SHUN_RELEASE_DWELL_S > 0.0:
             time.sleep(FORCE_SHUN_RELEASE_DWELL_S)
-        self.force_controller.check_limits(f"{context} 卸力后检查")
         print(
             f"[Force] {context}: 已抬升 "
             f"{float(contact_offset_mm) - release_offset:.1f}mm，"
             f"等待 {FORCE_SHUN_RELEASE_DWELL_S:.2f}s"
         )
-        return release_offset, True
+        tangent_limit = FORCE_SHUN_TANGENTIAL_RELEASE_N
+        if self._wait_force_released(f"{context} 卸力后检查", tangent_limit_n=tangent_limit):
+            return release_offset, True
+
+        if release_offset <= hover_offset:
+            return release_offset, False
+        print(f"[Force] {context}: 短距卸力不足，退回悬空位再检查")
+        if not self._move_force_pose_checked(
+            self._pose_from_frame_offset(frame, hover_offset),
+            f"{context} 卸力不足回悬空位",
+            MOVE_VEL_SLOW,
+        ):
+            return release_offset, False
+        return hover_offset, self._wait_force_released(
+            f"{context} 悬空位卸力检查", tangent_limit_n=tangent_limit
+        )
 
     def _recontact_shun_after_release(self, frame, release_offset_mm, context):
         return self._approach_to_target_force(
@@ -3603,7 +3747,7 @@ class LastTimeRos2Demo(_SdkLastTimeDemo):
         data = self.force_controller.check_limits(context)
         return self._force_axis_value(data), data
 
-    def _wait_force_released(self, context):
+    def _wait_force_released(self, context, *, tangent_limit_n=0.0):
         if self.force_controller is None:
             return True
 
@@ -3615,7 +3759,10 @@ class LastTimeRos2Demo(_SdkLastTimeDemo):
             last_data = data
             max_force = max(abs(data[0]), abs(data[1]), abs(data[2]))
             press_n = self._force_axis_value(data)
-            if max_force <= FORCE_RELEASE_LIMIT_N:
+            tangent_n = _tangential_force_n(data)
+            if max_force <= FORCE_RELEASE_LIMIT_N and (
+                tangent_limit_n <= 0.0 or tangent_n < tangent_limit_n
+            ):
                 print(
                     f"[Force] {context}: 已卸力 "
                     f"Fx={data[0]:.2f} Fy={data[1]:.2f} Fz={data[2]:.2f}N, "
@@ -3637,10 +3784,14 @@ class LastTimeRos2Demo(_SdkLastTimeDemo):
             time.sleep(self.force_controller._monitor_period)
 
         data = last_data or [0.0] * 6
+        tangent_detail = (
+            f", Ft={_tangential_force_n(data):.2f}N（需低于 {tangent_limit_n:.2f}N）"
+            if tangent_limit_n > 0.0 else ""
+        )
         print(
             f"[Force] {context}: 卸力超时 "
             f"Fx={data[0]:.2f} Fy={data[1]:.2f} Fz={data[2]:.2f}N, "
-            f"limit={FORCE_RELEASE_LIMIT_N:.1f}N"
+            f"limit={FORCE_RELEASE_LIMIT_N:.1f}N{tangent_detail}"
         )
         return False
 
@@ -4773,7 +4924,9 @@ class LastTimeRos2Demo(_SdkLastTimeDemo):
             normal_sources.append("plane")
             normal_ok_count += 1
 
-        tool_z_units = _smooth_unit_vectors(tool_z_units)
+        tool_z_units = _smooth_contact_normals(
+            tool_z_units, points_robot_mm, self.camera_origin_mm
+        )
         thigh_reference_tool_z = np.asarray(
             _tool_z_unit_from_rpy(INIT_POSE_P24[3], INIT_POSE_P24[4], INIT_POSE_P24[5]),
             dtype=np.float64,
@@ -6253,7 +6406,7 @@ def main():
         f"lift={FORCE_SHUN_RELEASE_LIFT_MM:.1f}mm "
         f"release_wait={FORCE_SHUN_RELEASE_DWELL_S:.2f}s "
         f"tangent_warn={FORCE_SHUN_TANGENTIAL_WARN_N:.1f}N "
-        f"tangent_release={FORCE_SHUN_TANGENTIAL_RELEASE_N:.1f}N"
+        f"tangent_release=当前顺筋目标力度，卸力确认切向上限={FORCE_SHUN_TANGENTIAL_RELEASE_N:.1f}N"
     )
     print(
         f"  MoveIt IK兜底: {'开启' if MOVEIT_IK_ENABLE and MOVEIT_JOINT_FALLBACK else '关闭'} "

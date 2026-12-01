@@ -20,6 +20,7 @@ from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from src.display.base_display import BaseDisplay
 from src.display.gui_display_model import GuiDisplayModel
+from src.display.force_telemetry import ForceTelemetryListener
 from src.utils.resource_finder import find_assets_dir
 
 
@@ -61,6 +62,7 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
         self.display_model = GuiDisplayModel()
         self.health_panel_model = HealthGuiModel()
         self.health_panel_model.alertRaised.connect(self._on_health_alert)
+        self.health_panel_model.stopMassageRequested.connect(self._on_health_stop_requested)
 
         # 表情管理
         self._emotion_cache = {}
@@ -72,8 +74,13 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
         self.current_status = ""
         self.is_connected = True
         self._massage_state_timer = None
+        self._force_telemetry_timer = None
+        self._force_telemetry_listener = None
+        self._force_session_id = ""
+        self._force_session_active = False
         self._massage_state_path = self._resolve_massage_state_path()
         self._last_massage_state_payload = None
+        self._trial_start_pending = False
         self._shoulder_check_process = None
         self._shoulder_check_last_line = ""
 
@@ -206,6 +213,11 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
         关闭窗口处理.
         """
         self._running = False
+        if self._force_telemetry_timer is not None:
+            self._force_telemetry_timer.stop()
+        if self._force_telemetry_listener is not None:
+            self._force_telemetry_listener.close()
+            self._force_telemetry_listener = None
         if self.system_tray:
             self.system_tray.hide()
         if self.root:
@@ -323,6 +335,12 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
         qml_context = self.qml_widget.rootContext()
         qml_context.setContextProperty("displayModel", self.display_model)
         qml_context.setContextProperty("healthPanelModel", self.health_panel_model)
+        qml_context.setContextProperty("forceTrialMode", os.environ.get("MASSAGE_TRIAL_MODE") == "1")
+        qml_context.setContextProperty(
+            "forceTrialRubbingEnabled",
+            os.environ.get("MASSAGE_TRIAL_ROUFA_APPROVED") == "1"
+            and os.environ.get("FT_ROU_FA_ENABLED") == "1",
+        )
         qml_context.setContextProperty("healthPanelUrl", QUrl.fromLocalFile(str(HEALTH_GUI_DIR / "HealthPanel.qml")))
         # 加载 QML 文件
         qml_file = Path(__file__).parent / "gui_display.qml"
@@ -345,6 +363,7 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
         """
         await self.update_emotion("neutral")
         self._setup_massage_state_monitor()
+        self._setup_force_telemetry_monitor()
 
         # 根据配置决定显示模式
         if getattr(self, "_is_fullscreen", False):
@@ -371,6 +390,27 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
         self._massage_state_timer = QTimer(self.root)
         self._massage_state_timer.timeout.connect(self._refresh_massage_state)
         self._massage_state_timer.start(800)
+
+    def _setup_force_telemetry_monitor(self):
+        host = os.environ.get("FT_AGENT_FORCE_TELEMETRY_HOST", "127.0.0.1")
+        port = int(os.environ.get("FT_AGENT_FORCE_GUI_TELEMETRY_PORT", "45823"))
+        try:
+            self._force_telemetry_listener = ForceTelemetryListener(host, port)
+        except OSError as exc:
+            self.logger.warning("实时力度显示无法监听端口 %s: %s", port, exc)
+            return
+        self._force_telemetry_timer = QTimer(self.root)
+        self._force_telemetry_timer.timeout.connect(self._poll_force_telemetry)
+        self._force_telemetry_timer.start(100)
+
+    def _poll_force_telemetry(self):
+        if self._force_telemetry_listener is None:
+            return
+        reading = self._force_telemetry_listener.poll(
+            self._force_session_id, self._force_session_active
+        )
+        self.display_model.update_live_force(reading)
+
     def _refresh_massage_state(self):
         """
         从 current_session.json 读取最新按摩任务状态.
@@ -389,9 +429,78 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
             return
         self._last_massage_state_payload = payload_key
         self.display_model.update_massage_state(payload)
+        self._refresh_force_trial_state(payload)
         session_key = str(payload.get("session_id") or "")
+        self._force_session_id = session_key
+        self._force_session_active = bool(session_key and str(payload.get("status") or "").lower() in {"running", "pausing", "stopping"})
         active = bool(session_key and str(payload.get("status") or "").lower() in {"running", "pausing", "paused"})
         self.health_panel_model.set_massage_session(session_key, active)
+
+    def _refresh_force_trial_state(self, state):
+        directory = state.get("force_trial_directory")
+        status = state.get("status")
+        if not directory or status not in {"stopped", "completed", "paused", "error"}:
+            return
+        try:
+            path = Path(directory) / "result.json"
+            trial = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            if status == "error":
+                self._set_force_trial_message("执行异常，试次详情见本次记录目录")
+            return
+        labels = {"completed": "已保存", "paused": "暂停，记录已保存",
+                  "stopped": "已中止，记录已保存", "partial": "部分完成，记录已保存",
+                  "error": "执行异常，记录已保存"}
+        message = labels.get(trial.get("status"), "记录已保存")
+        if trial.get("capture_errors"):
+            message += " · 采样需复核"
+        self._set_force_trial_message(message)
+
+    def _set_force_trial_message(self, message):
+        if self.qml_widget is not None:
+            root = self.qml_widget.rootObject()
+            if root is not None:
+                root.setProperty("trialMessage", message)
+
+    def _on_start_force_trial(self, action, participant, trial_number, target, pilot):
+        if not self._trial_start_pending:
+            self._trial_start_pending = True
+            asyncio.create_task(self._start_force_trial(action, participant, trial_number, target, pilot))
+
+    async def _start_force_trial(self, action, participant, trial_number, target, pilot):
+        from src.mcp.tools.fairino_massage.runtime import get_runtime
+
+        try:
+            result = await get_runtime().start_force_trial(action, participant, trial_number, target, pilot)
+            message = result.get("message", "试验启动失败")
+            self._set_force_trial_message(message)
+        except Exception as exc:
+            self.logger.exception("试验启动异常")
+            self._set_force_trial_message(f"试验启动异常：{exc}")
+        finally:
+            self._trial_start_pending = False
+
+    def _on_stop_force_trial(self):
+        asyncio.create_task(self._stop_force_trial())
+
+    async def _stop_force_trial(self):
+        from src.mcp.tools.fairino_massage.runtime import get_runtime
+
+        try:
+            runtime = get_runtime()
+            current = (await runtime.status())["state"]
+            if not current.get("force_trial_directory") or current.get("status") not in {
+                "running", "pausing", "paused", "stopping"
+            }:
+                self._set_force_trial_message("当前没有进行中的试次")
+                return
+            result = await runtime.stop(
+                control_source="trial_gui", expected_session_id=current["session_id"]
+            )
+            self._set_force_trial_message(result.get("message", "已请求停止"))
+        except Exception as exc:
+            self.logger.exception("试验停止请求异常")
+            self._set_force_trial_message(f"停止请求异常：{exc}")
 
     def _on_health_alert(self, speech: str, priority: int) -> None:
         """Bridge a health-module event to Xiaozhi's restricted voice path."""
@@ -405,6 +514,31 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
             app.spawn(app.announce_health_alert(speech, priority), "health:announce")
         except Exception as exc:
             self.logger.warning("体征预警语音调度失败: %s", exc)
+
+    def _on_health_stop_requested(self, session_id: str, alert_key: str) -> None:
+        """Stop the affected session through the same safe runtime path as the GUI."""
+        self.logger.warning("体征异常 %s：请求停止按摩会话 %s", alert_key, session_id)
+        try:
+            from src.application import Application
+            app = Application.get_instance()
+            if not app.running:
+                self.logger.error("体征异常自动停止失败：小智应用尚未运行")
+                return
+            app.spawn(self._stop_massage_for_health_alert(session_id, alert_key), "health:stop_massage")
+        except Exception as exc:
+            self.logger.error("体征异常自动停止调度失败: %s", exc, exc_info=True)
+
+    async def _stop_massage_for_health_alert(self, session_id: str, alert_key: str) -> None:
+        from src.mcp.tools.fairino_massage.runtime import get_runtime
+
+        result = await get_runtime().stop(
+            control_source=f"health_alert:{alert_key}",
+            expected_session_id=session_id,
+        )
+        if result.get("success"):
+            self.logger.warning("体征异常自动停止完成: %s", result.get("message"))
+        else:
+            self.logger.error("体征异常自动停止未完成: %s", result.get("message"))
 
     # =========================================================================
     # 信号连接
@@ -429,6 +563,8 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
             "sendButtonClicked": self._on_send_button_click,
             "settingsButtonClicked": self._on_settings_button_click,
             "shoulderCheckClicked": self._on_shoulder_check_click,
+            "startForceTrial": self._on_start_force_trial,
+            "stopForceTrial": self._on_stop_force_trial,
         }
 
         # 标题栏控制信号映射

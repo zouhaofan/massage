@@ -5,6 +5,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from src.utils.logging_config import get_logger
@@ -33,10 +35,14 @@ EXECUTION_LOCK_PATH = STATE_DIR / "massage_execution.lock"
 DETECT_RUNNER = FAIRINO_DIR / "run_ft_agent_process_env.sh"
 EXECUTE_RUNNER = FAIRINO_DIR / "run_ft_agent_process_ros2.sh"
 MASSAGE_CLI = PROJECT_ROOT / "massage"
+TRIAL_DATA_DIR = PROJECT_ROOT / "zxq" / "力控原始数据"
+TRIAL_PILOT_DIR = PROJECT_ROOT / "zxq" / "力控试采数据"
 MASSAGE_ACTION_SEQUENCE = ("dian_jin", "fen_jin", "shun_jin")
+OPTIONAL_MASSAGE_ACTIONS = ("rou_fa",)
 FORCE_ADJUST_STEP_N = float(os.environ.get("FAIRINO_MASSAGE_FORCE_ADJUST_STEP_N", "5.0"))
 BACK_FORCE_TARGET_N = float(os.environ.get("LASTTIME_FORCE_N", "10.0"))
-BACK_SHUN_JIN_FORCE_N = float(os.environ.get("BACK_SHUN_JIN_FORCE_N", "2.0"))
+BACK_SHUN_JIN_FORCE_N = float(os.environ.get("BACK_SHUN_JIN_FORCE_N", "10.0"))
+ROU_FA_FORCE_N = float(os.environ.get("FT_ROU_FA_FORCE_N", "10.0"))
 THIGH_OUTER_FORCE_TARGET_N = float(
     os.environ.get(
         "THIGH_OUTER_FORCE_N",
@@ -254,7 +260,9 @@ def _normalize_massage_action(value: str) -> str:
         return "fen_jin"
     if text in {"shun", "shunjin", "shun_jin", "stroke", "follow", "line_stroke", "顺筋"}:
         return "shun_jin"
-    raise ValueError(f"未知按摩动作: {value!r}; 支持 dian_jin/fen_jin/shun_jin")
+    if text in {"rou", "roufa", "rou_fa", "rub", "揉法", "按揉"}:
+        return "rou_fa"
+    raise ValueError(f"未知按摩动作: {value!r}; 支持 dian_jin/fen_jin/shun_jin/rou_fa")
 
 
 def _normalize_massage_actions(actions=None) -> List[str]:
@@ -272,7 +280,7 @@ def _normalize_massage_actions(actions=None) -> List[str]:
     requested = {_normalize_massage_action(item) for item in raw_items}
     if not requested:
         return list(MASSAGE_ACTION_SEQUENCE)
-    return [action for action in MASSAGE_ACTION_SEQUENCE if action in requested]
+    return [action for action in MASSAGE_ACTION_SEQUENCE + OPTIONAL_MASSAGE_ACTIONS if action in requested]
 
 
 def _normalize_force_direction(direction: str = "") -> Optional[int]:
@@ -321,6 +329,8 @@ def _default_force_target_n(
 ) -> float:
     if target == "back" and actions == ["shun_jin"]:
         return float(BACK_SHUN_JIN_FORCE_N)
+    if actions == ["rou_fa"]:
+        return float(ROU_FA_FORCE_N)
 
     state_target = _normalize_target(state.get("target") or "")
     state_default = state.get("default_force_target_n")
@@ -415,6 +425,8 @@ def _stage_for_actions(actions: List[str]) -> str:
         return "point_actions"
     if "shun_jin" in actions:
         return "shun_jin"
+    if "rou_fa" in actions:
+        return "rou_fa"
     return "completed"
 
 
@@ -480,7 +492,20 @@ def _massage_progress_percent(state: Dict[str, Any]) -> Optional[int]:
         return min(99, int(round(70 + (point_index / point_count) * 30)))
     if stage == "point_actions":
         return min(69, int(round((point_index / point_count) * 70)))
+    if stage == "rou_fa":
+        return min(99, int(round((point_index / point_count) * 100)))
     return 0
+
+
+def _partial_completion_message(report: Dict[str, Any]) -> str:
+    failures = report.get("point_failures") or []
+    details = "，".join(
+        f"第{item['point']}点{item['stage']}"
+        for item in failures if item.get("point") and item.get("stage")
+    )
+    if details:
+        return f"按摩部分完成，{details}"
+    return "按摩部分完成，有动作未完成"
 
 
 def _status_summary(state: Dict[str, Any]) -> str:
@@ -496,12 +521,12 @@ def _status_summary(state: Dict[str, Any]) -> str:
     if status == "detected":
         force_text = ""
         if state.get("force_target_n") is not None:
-            force_text = f"目标力度={float(state.get('force_target_n')):.1f}N；"
+            force_text = f"目标力度={float(state.get('force_target_n')):g}N；"
         return f"{speech_label}检测已完成，轨迹已保存，共 {point_count} 个点；{force_text}尚未开始按摩。轨迹文件：{trajectory_path}"
     if status == "running":
         force_text = ""
         if state.get("force_target_n") is not None:
-            force_text = f"，目标力度={float(state.get('force_target_n')):.1f}N"
+            force_text = f"，目标力度={float(state.get('force_target_n')):g}N"
         return (
             f"{speech_label}按摩正在执行，阶段={state.get('stage')}，动作={state.get('current_action')}，"
             f"点位={int(state.get('current_point_index') or 0)}/{point_count}，进度={progress}%{force_text}"
@@ -511,7 +536,7 @@ def _status_summary(state: Dict[str, Any]) -> str:
     if status == "paused":
         force_text = ""
         if state.get("force_target_n") is not None:
-            force_text = f"，目标力度={float(state.get('force_target_n')):.1f}N"
+            force_text = f"，目标力度={float(state.get('force_target_n')):g}N"
         return (
             f"{speech_label}按摩已暂停，可继续；恢复点 stage={state.get('resume_stage')}，"
             f"action={_infer_resume_action(state)}，point_index={state.get('resume_point_index')}，"
@@ -523,6 +548,9 @@ def _status_summary(state: Dict[str, Any]) -> str:
         return f"{speech_label}正在停止，等待执行器退出。"
     if status == "stopped":
         if state.get("stage") == "completed" or state.get("current_action") == "completed":
+            report = ((state.get("last_result") or {}).get("execute") or {}).get("report") or {}
+            if report.get("status") == "partial":
+                return f"{speech_label}{state.get('message') or _partial_completion_message(report)}。"
             home_result = state.get("stop_home_result") or {}
             if home_result.get("ok"):
                 return f"{speech_label}按摩已完成并停止，机械臂已回到起始位置，进度=100%。"
@@ -569,6 +597,7 @@ def _empty_state() -> Dict[str, Any]:
         "stop_home_result": None,
         "execution_id": None,
         "worker_log_path": None,
+        "force_trial_directory": None,
         "worker_result_path": None,
         "worker_pid": None,
         "gesture_status": "idle",
@@ -1191,6 +1220,41 @@ class FairinoMassageRuntime:
             resume=resume,
         )
 
+    async def start_force_trial(
+        self, action: str, participant: str, trial_number: int, target_text: str, pilot: bool = True
+    ) -> Dict[str, Any]:
+        participant = participant.strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,23}", participant):
+            return {"success": False, "message": "请填写编号，例如 P01，使用字母、数字、下划线或短横线"}
+        if action not in MASSAGE_ACTION_SEQUENCE + OPTIONAL_MASSAGE_ACTIONS:
+            return {"success": False, "message": "请选择一种手法"}
+        if action == "rou_fa" and (
+            os.environ.get("MASSAGE_TRIAL_ROUFA_APPROVED") != "1"
+            or os.environ.get("FT_ROU_FA_ENABLED") != "1"
+        ):
+            return {"success": False, "message": "真人揉法尚未按现场核准配置启用"}
+        if not 1 <= trial_number <= 15:
+            return {"success": False, "message": "手法内试次应为 1 至 15"}
+        try:
+            target_n = float(target_text)
+        except ValueError:
+            return {"success": False, "message": "请输入现场方案中本次试验的目标力"}
+        if not math.isfinite(target_n) or target_n != _clamp_force_target_n(target_n):
+            return {"success": False, "message": "目标力超出当前软件配置范围"}
+        return self._start_worker(
+            actions=action,
+            target="back",
+            trajectory_path="",
+            resume=False,
+            force_trial={
+                "participant": participant,
+                "trial_number": trial_number,
+                "action": action,
+                "requested_target_n": target_n,
+                "pilot": pilot,
+            },
+        )
+
     async def resume(self) -> Dict[str, Any]:
         return self._start_worker(actions="", target="auto", trajectory_path="", resume=True)
 
@@ -1357,6 +1421,10 @@ class FairinoMassageRuntime:
 
         with self._lock:
             self._refresh_state_from_disk_unlocked()
+            if self._state.get("force_trial_directory") and self._state.get("status") in {
+                "running", "pausing", "paused", "stopping"
+            }:
+                return {"success": False, "message": "本次试验目标力已固定，可停止后另开试次"}
             worker_alive = self._is_worker_alive_unlocked()
             status = str(self._state.get("status") or "").strip().lower()
 
@@ -1493,6 +1561,7 @@ class FairinoMassageRuntime:
         target: str,
         trajectory_path: str,
         resume: bool,
+        force_trial: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             self._refresh_state_from_disk_unlocked()
@@ -1504,6 +1573,20 @@ class FairinoMassageRuntime:
                 }
 
             state = self._state
+            trial_mode = os.environ.get("MASSAGE_TRIAL_MODE") == "1"
+            if trial_mode and force_trial is None:
+                return {"success": False, "message": "请用「记录并开始」选择手法和试次"}
+            if force_trial is not None and not trial_mode:
+                return {"success": False, "message": "请从真人试验入口启动 GUI"}
+            if resume and state.get("force_trial_directory"):
+                return {"success": False, "message": "暂停试次已保留，请结束后另开试次"}
+            if force_trial is not None and (
+                state.get("target") != "back"
+                or state.get("status") not in {"detected", "stopped", "completed"}
+                or (state.get("status") == "stopped" and state.get("stop_home_result")
+                    and not state["stop_home_result"].get("ok"))
+            ):
+                return {"success": False, "message": "请先确认背部轨迹已保存且机械臂已结束上一次任务"}
             path = trajectory_path or state.get("trajectory_path")
             if not path:
                 return {
@@ -1566,6 +1649,7 @@ class FairinoMassageRuntime:
             pending_force_preset = state.get("pending_force_preset")
             pending_force_applied = bool(
                 not resume
+                and force_trial is None
                 and _pending_force_matches(
                     pending_force_preset,
                     normalized_target,
@@ -1574,6 +1658,7 @@ class FairinoMassageRuntime:
             )
             pending_force_discarded = bool(
                 not resume
+                and force_trial is None
                 and isinstance(pending_force_preset, dict)
                 and not pending_force_applied
             )
@@ -1588,7 +1673,26 @@ class FairinoMassageRuntime:
             # applied to it.  The existing absolute force clamp remains the
             # final safety boundary.
             bmi_recommendation = None
-            if not resume and selected_force_target_n is not None:
+            force_trial_directory = None
+            if force_trial is not None:
+                selected_force_target_n = force_trial["requested_target_n"]
+                data_dir = TRIAL_PILOT_DIR if force_trial["pilot"] else TRIAL_DATA_DIR
+                force_trial_directory = data_dir / execution_id
+                try:
+                    force_trial_directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+                    manifest = {
+                        **force_trial,
+                        "started_at": datetime.now().astimezone().isoformat(),
+                        "execution_id": execution_id,
+                        "target": normalized_target,
+                        "trajectory_file": Path(path).name,
+                    }
+                    (force_trial_directory / "trial.json").write_text(
+                        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                except OSError as exc:
+                    return {"success": False, "message": f"无法建立试验记录：{exc}"}
+            if not resume and selected_force_target_n is not None and force_trial is None:
                 bmi_baseline_force_n = float(selected_force_target_n)
                 bmi_recommendation = MassageRecommendationStore().consume(selected_force_target_n)
                 if bmi_recommendation is not None:
@@ -1603,7 +1707,7 @@ class FairinoMassageRuntime:
                         selected_force_target_n,
                     )
             last_pending_force_preset = state.get("last_pending_force_preset")
-            if not resume and isinstance(pending_force_preset, dict):
+            if not resume and isinstance(pending_force_preset, dict) and force_trial is None:
                 last_pending_force_preset = dict(pending_force_preset)
                 last_pending_force_preset.update(
                     status="applied" if pending_force_applied else "discarded",
@@ -1654,6 +1758,10 @@ class FairinoMassageRuntime:
                 else:
                     result_message = "按摩任务已启动"
 
+            if force_trial is not None:
+                trial_kind = "试采" if force_trial["pilot"] else "正式试验"
+                state_message = f"正在执行{trial_kind}，目标力度 {selected_force_target_n:g} N"
+                result_message = f"{trial_kind}已启动，目标力度 {selected_force_target_n:g} N"
             if bmi_recommendation is not None:
                 logger.info("[FairinoMassage] %s", result_message)
 
@@ -1666,13 +1774,13 @@ class FairinoMassageRuntime:
                 actions=normalized_actions,
                 force_target_n=selected_force_target_n,
                 pending_force_preset=(
-                    pending_force_preset if resume else None
+                    pending_force_preset if resume or force_trial is not None else None
                 ),
                 last_pending_force_preset=last_pending_force_preset,
                 session_force_override_active=(
                     bool(state.get("session_force_override_active"))
                     if resume
-                    else pending_force_applied or bmi_recommendation is not None
+                    else force_trial is not None or pending_force_applied or bmi_recommendation is not None
                 ),
                 bmi_massage_recommendation=bmi_recommendation,
                 stage=start_stage,
@@ -1688,6 +1796,7 @@ class FairinoMassageRuntime:
                 message=state_message,
                 execution_id=execution_id,
                 worker_log_path=str(worker_log_path),
+                force_trial_directory=str(force_trial_directory) if force_trial_directory else None,
                 worker_result_path=str(worker_result_path),
             )
             self._save_state_unlocked()
@@ -1703,7 +1812,7 @@ class FairinoMassageRuntime:
                     (
                         bool(state.get("session_force_override_active"))
                         if resume
-                        else pending_force_applied or bmi_recommendation is not None
+                        else force_trial is not None or pending_force_applied or bmi_recommendation is not None
                     ),
                     start_stage,
                     start_point_index,
@@ -1712,6 +1821,7 @@ class FairinoMassageRuntime:
                     start_step_index,
                     execution_id,
                 ),
+                kwargs=({"force_trial_directory": force_trial_directory} if force_trial is not None else {}),
                 daemon=True,
                 name="fairino-massage-worker",
             )
@@ -1721,8 +1831,8 @@ class FairinoMassageRuntime:
                 "success": True,
                 "message": result_message,
                 "force_target_n": selected_force_target_n,
-                "pending_force_applied": pending_force_applied,
-                "pending_force_discarded": pending_force_discarded,
+                "pending_force_applied": pending_force_applied and force_trial is None,
+                "pending_force_discarded": pending_force_discarded and force_trial is None,
                 "state": self._state_copy_unlocked(),
             }
 
@@ -1740,6 +1850,7 @@ class FairinoMassageRuntime:
         start_repeat_index: int,
         start_step_index: int,
         execution_id: str,
+        force_trial_directory: Optional[Path] = None,
     ):
         proc = None
         try:
@@ -1782,6 +1893,8 @@ class FairinoMassageRuntime:
                 cmd.extend(["--force-target-n", str(float(force_target_n))])
             if force_target_override:
                 cmd.append("--force-target-override")
+            if force_trial_directory is not None:
+                cmd.extend(["--force-trial-directory", str(force_trial_directory)])
             env = os.environ.copy()
             env.setdefault("PYTHONUNBUFFERED", "1")
 
@@ -1874,10 +1987,14 @@ class FairinoMassageRuntime:
                     message="按摩已停止",
                     last_result=result,
                 )
-            elif result.get("ok"):
+            elif result.get("ok") or report_status == "partial":
                 home_result = None
                 result_for_state = _jsonable(result)
-                if _env_enabled("FAIRINO_MASSAGE_RETURN_HOME_ON_COMPLETE", True):
+                completion_text = (
+                    _partial_completion_message(report)
+                    if report_status == "partial" else "按摩动作执行完成"
+                )
+                if result.get("ok") and _env_enabled("FAIRINO_MASSAGE_RETURN_HOME_ON_COMPLETE", True):
                     self._update_state(
                         status="stopping",
                         stage="completed",
@@ -1890,7 +2007,7 @@ class FairinoMassageRuntime:
                         resume_action=None,
                         resume_repeat_index=0,
                         resume_step_index=0,
-                        message="按摩动作执行完成，正在回到起始位置",
+                        message=f"{completion_text}，正在回到起始位置",
                         last_result=result_for_state,
                     )
                     try:
@@ -1904,13 +2021,14 @@ class FairinoMassageRuntime:
                     result_for_state["completion_home_result"] = _jsonable(home_result)
 
                 home_ok = home_result is None or bool(home_result.get("ok"))
-                message = (
-                    "按摩动作执行完成，机械臂已回到起始位置"
-                    if home_result is not None and home_ok
-                    else "按摩动作执行完成，任务已停止"
-                )
-                if home_result is not None and not home_ok:
-                    message = home_result.get("message") or "按摩动作执行完成，但机械臂回起始位置失败"
+                message = f"{completion_text}，任务已停止"
+                if report_status == "partial":
+                    message = f"{completion_text}，机械臂已返回安全位置"
+                elif home_result is not None and home_ok:
+                    message = f"{completion_text}，机械臂已回到起始位置"
+                elif home_result is not None:
+                    home_error = home_result.get("message") or "机械臂回起始位置失败"
+                    message = f"{completion_text}，{home_error}"
                 self._update_state(
                     status="stopped" if home_ok else "error",
                     stage="completed",
@@ -1979,11 +2097,13 @@ class FairinoMassageRuntime:
         *,
         control_source: Optional[str] = None,
         gesture_command: Optional[str] = None,
+        expected_session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         async with self._stop_lock:
             return await self._stop_once(
                 control_source=control_source,
                 gesture_command=gesture_command,
+                expected_session_id=expected_session_id,
             )
 
     async def _stop_once(
@@ -1991,9 +2111,19 @@ class FairinoMassageRuntime:
         *,
         control_source: Optional[str] = None,
         gesture_command: Optional[str] = None,
+        expected_session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             self._refresh_state_from_disk_unlocked()
+            if expected_session_id and (
+                self._state.get("session_id") != expected_session_id
+                or self._state.get("status") not in {"running", "pausing", "paused", "stopping"}
+            ):
+                return {
+                    "success": False,
+                    "message": "体征预警对应的按摩任务已结束或会话已变更",
+                    "state": self._state_copy_unlocked(),
+                }
             worker_alive = self._is_worker_alive_unlocked()
             if not worker_alive and self._state.get("status") == "stopped":
                 state = self._state_copy_unlocked()

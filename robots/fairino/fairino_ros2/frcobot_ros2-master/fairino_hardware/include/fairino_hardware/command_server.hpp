@@ -46,6 +46,7 @@ public:
     std::string GetDHCompensation(std::string para);
     std::string GetWeldingBreakOffState(std::string para);
     std::string GetErrorCode(std::string para);
+    std::string ReadActualTCPPose(std::string para);
     std::string GetInverseKin(std::string para);
 
     //普通设置类
@@ -108,6 +109,7 @@ public:
     std::string ServoJ(std::string para);
     std::string ServoCartSmooth(std::string para);
     std::string ServoCartForceFenJin(std::string para);
+    std::string ServoCartForceRouFa(std::string para);
     std::string ServoCartForceApproach(std::string para);
     std::string SplineStart(std::string para);
     std::string SplinePTP(std::string para);
@@ -231,6 +233,7 @@ private:
     {"GetControllerVersion",&robot_command_thread::GetControllerVersion},
     {"GetWeldingBreakOffState",&robot_command_thread::GetWeldingBreakOffState},
     {"GetErrorCode",&robot_command_thread::GetErrorCode},
+    {"ReadActualTCPPose",&robot_command_thread::ReadActualTCPPose},
     {"GetInverseKin",&robot_command_thread::GetInverseKin},
     {"DragTeachSwitch",&robot_command_thread::DragTeachSwitch},
     {"RobotEnable",&robot_command_thread::RobotEnable},
@@ -281,6 +284,7 @@ private:
     {"ServoJ",&robot_command_thread::ServoJ},
     {"ServoCartSmooth",&robot_command_thread::ServoCartSmooth},
     {"ServoCartForceFenJin",&robot_command_thread::ServoCartForceFenJin},
+    {"ServoCartForceRouFa",&robot_command_thread::ServoCartForceRouFa},
     {"ServoCartForceApproach",&robot_command_thread::ServoCartForceApproach},
     {"SplineStart",&robot_command_thread::SplineStart},
     {"SplinePTP",&robot_command_thread::SplinePTP},

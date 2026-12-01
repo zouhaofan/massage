@@ -28,14 +28,6 @@ HEALTH_SCRIPT = HEALTH_DIR / "health"
 VITAL_COLUMNS = ("heart_rate_bpm", "spo2_percent", "temperature_c")
 MAX_TREND_POINTS = 12
 LOW_BATTERY_PERCENT = 20
-IDLE_ALERT_TEXT = {
-    "spo2_watch": ("血氧持续低于95%，请检查佩戴并复测。", "血氧持续低于95%，请检查手环佩戴，并确认是否不适。"),
-    "spo2_urgent": ("血氧持续低于或等于88%，请立即复测并尽快就医。", "血氧持续低于88%，请立即复测并尽快就医。"),
-    "temp_high": ("手环体温读数持续达到或超过38℃，请用体温计复测；如确认发热或有不适，请咨询医生。", "手环体温读数持续高于38℃，请立即用体温计复测；如确认发热或有不适，请及时就医。"),
-    "temp_urgent": ("手环体温读数持续低于或等于35℃，请立即用体温计复测；如复测仍低或有不适，请及时就医。", "手环体温读数持续低于35℃，请立即用体温计复测；如仍偏低或有不适，请及时就医。"),
-    "hr_rise": ("心率较个人基线明显升高，请确认是否不适并检查手环佩戴。", "心率较个人基线明显升高，请检查手环佩戴，并确认是否不适。"),
-    "hr_fall": ("心率较个人基线明显下降，请确认是否头晕或不适并检查手环佩戴。", "心率较个人基线明显下降，请检查手环佩戴，并确认是否头晕或不适。"),
-}
 
 
 def _number(value: Any) -> Optional[float]:
@@ -95,6 +87,7 @@ class HealthGuiModel(QObject):
 
     stateChanged = pyqtSignal()
     alertRaised = pyqtSignal(str, int)
+    stopMassageRequested = pyqtSignal(str, str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -106,6 +99,7 @@ class HealthGuiModel(QObject):
         self._alert_engine = VitalAlertEngine()
         self._massage_session_key = ""
         self._massage_active = False
+        self._stop_requested_session: Optional[str] = None
         self._alert_started_at = self._session_started
         self._source = resolve_active_source()
         if self._source.mode == "demo":
@@ -213,14 +207,13 @@ class HealthGuiModel(QObject):
         session_key = self._massage_session_key if self._massage_active else "health-monitor"
         evaluated = self._alert_engine.evaluate(alert_samples, session_key=f"{session_key}:{device_key}")
         alert = evaluated["alert"]
-        if alert and not self._massage_active:
-            message, speech = IDLE_ALERT_TEXT[alert["key"]]
-            alert = {**alert, "message": message, "speech": speech}
         state["physiological_alert"] = alert
+        if alert and self._massage_active and self._massage_session_key != self._stop_requested_session:
+            self._stop_requested_session = self._massage_session_key
+            self.stopMassageRequested.emit(self._massage_session_key, alert["key"])
         if evaluated["announcement"]:
             announcement = evaluated["announcement"]
-            speech = announcement["speech"] if self._massage_active else IDLE_ALERT_TEXT[announcement["key"]][1]
-            self.alertRaised.emit(speech, announcement["priority"])
+            self.alertRaised.emit(announcement["speech"], announcement["priority"])
         if not latest or (not self._has_valid_measurement and not self._valid(latest)):
             state.update(status="等待接收", color="#8A94A6", message="等待本次会话的首条有效体征数据")
         else:

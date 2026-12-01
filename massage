@@ -54,11 +54,32 @@ Usage:
   ./massage stop       Stop FAIRINO ROS2, MoveIt, and residual ft.py runner
   ./massage clean      Kill residual ROS2/FAIRINO/MoveIt/ft.py processes
   ./massage gui        Start py-xiaozhi GUI
+  ./massage trial-gui  Start GUI with single-action force trial recording
+  ./massage voice-test Start XiaoZhi voice recognition UI without robot startup or massage tools
+  ./massage voice-test time  Show time from recording stop to STT result
+  ./health/health setup            Install wristband receiver dependencies (first run)
+  ./health/health start            Start wristband MQTT receiver in background
+  ./health/health receiver-status  Check whether the receiver is running
+  ./health/health logs             Show recent receiver logs
+  ./health/health status           Check wristband data status
+  ./health/health                  Show latest wristband reading
+  ./health/health history          Show saved wristband readings
+  ./health/health stop             Stop the background receiver
+  ./health/health prune --days 90  Remove readings older than 90 days
   ./massage band-demo start  Build one timed database with all cases and switch wristband reads
   ./massage band-demo status|stop  Inspect or restore real wristband reads
   ./massage gesture-check Open a camera-only hand-gesture preview (no robot motion)
+  ./massage gesture-check time  Preview gestures and show recognition time per frame
+  ./massage bladder-check Compare four bladder meridians with their reference strips in cm
   ./massage shoulder-check Show side-lying shoulder symmetry (camera only)
+  ./massage shoulder-check time  Show per-frame shoulder detection time
+  ./massage shoulder-check-seated Measure seated shoulder height and log each result
+  ./massage shoulder-check-seated time  Also show per-frame detection time
   ./massage force-monitor Open the read-only force sensor monitor
+  ./massage roufa TRAJECTORY.json
+                         Run rubbing directly from one locked trajectory (no XiaoZhi/gesture monitor)
+  ./massage roufa-status Show the direct rubbing session state
+  ./massage roufa-stop   Request a safe stop for the direct rubbing session
   ./massage calibrate  Start RealSense + ArUco camera-to-robot calibration
   ./massage adjust-lines Open the live four-line offset editor
   ./massage detect TARGET Continuously show an OpenCV detection scene
@@ -74,6 +95,8 @@ Notes:
   start and stop return to the recorded pose when MASSAGE_HOME_ON_START/STOP is enabled.
   gui returns to the recorded pose before opening py-xiaozhi when MASSAGE_HOME_ON_GUI_START is enabled.
   band-demo changes wristband reads only; normal GUI, voice and massage controls remain live.
+  Wristband receiver commands run independently of the FAIRINO robot and GUI.
+  time modes append results to recognition_timing/{gesture,voice,shoulder,shoulder_seated}.txt.
   stop is not a physical emergency stop. Use the robot emergency stop button when needed.
 
 Environment:
@@ -96,6 +119,7 @@ Environment:
   XIAOZHI_MASSAGE_ONLY=${XIAOZHI_MASSAGE_ONLY:-1}
   CALIBRATION_PYTHON=${CALIBRATION_PYTHON}
   XIAOZHI_GUI_CLEAN_ON_START=${XIAOZHI_GUI_CLEAN_ON_START:-1}
+  FT_ROU_FA_ENABLED=1 (enabled by ./massage gui by default and forced by ./massage roufa)
   MASSAGE_REALSENSE_AUTO_ATTACH=${MASSAGE_REALSENSE_AUTO_ATTACH:-1}
   MASSAGE_REALSENSE_REQUIRED=${MASSAGE_REALSENSE_REQUIRED:-1}
   REALSENSE_USB_HARDWARE_ID=${REALSENSE_USB_HARDWARE_ID:-8086:0b3a}
@@ -1162,23 +1186,151 @@ run_xiaozhi_gui() {
   cd "${XIAOZHI_DIR}"
   export XIAOZHI_PUSH_TO_TALK_ONLY="${XIAOZHI_PUSH_TO_TALK_ONLY:-1}"
   export XIAOZHI_MASSAGE_ONLY="${XIAOZHI_MASSAGE_ONLY:-1}"
+  if flag_enabled "${MASSAGE_TRIAL_MODE:-0}"; then
+    # Trial mode requires explicitly configured rubbing settings.
+    export FT_ROU_FA_ENABLED="${FT_ROU_FA_ENABLED:-0}"
+  else
+    # Verified dummy-only rubbing profile for the GUI detect -> roufa workflow.
+    # Keep this local to the launched GUI and its worker processes; the library
+    # itself remains disabled unless a launcher explicitly opts in.
+    export FT_ROU_FA_ENABLED="${FT_ROU_FA_ENABLED:-1}"
+    export FT_ROU_FA_FORCE_N="${FT_ROU_FA_FORCE_N:-10}"
+    export FT_ROU_FA_RADIUS_LONG_MM="${FT_ROU_FA_RADIUS_LONG_MM:-4}"
+    export FT_ROU_FA_RADIUS_SHORT_MM="${FT_ROU_FA_RADIUS_SHORT_MM:-3}"
+    export FT_ROU_FA_SEGMENTS_PER_CIRCLE="${FT_ROU_FA_SEGMENTS_PER_CIRCLE:-16}"
+    export FT_ROU_FA_CIRCLES_PER_POINT="${FT_ROU_FA_CIRCLES_PER_POINT:-2}"
+  fi
+  # Gesture recognition shares the camera and previously paused a rubbing
+  # session on an incidental Closed_Fist.  Voice/UI safety controls remain.
+  export FAIRINO_GESTURE_ENABLE="${FAIRINO_GESTURE_ENABLE:-0}"
   exec "${XIAOZHI_PYTHON}" main.py --mode gui "$@"
 }
 
-run_shoulder_check() {
-  local runner="${FAIRINO_DIR}/run_shoulder_symmetry.sh"
-  if [[ ! -x "${runner}" ]]; then
-    echo "找不到肩部对称性检测程序: ${runner}" >&2
+run_voice_test() {
+  if [[ "${1:-}" == "time" ]]; then
+    export XIAOZHI_VOICE_TEST_TIMING=1
+    shift
+  fi
+  if [[ ! -x "${XIAOZHI_PYTHON}" || ! -f "${XIAOZHI_DIR}/main.py" ]]; then
+    echo "小智语音客户端或 Python 环境不存在: ${XIAOZHI_DIR}" >&2
     return 1
   fi
-  if [[ "${1:-}" != "-h" && "${1:-}" != "--help" ]]; then
-    if ! ensure_realsense_attached; then
-      echo "肩部对称性检测启动：RealSense 未就绪。" >&2
-      return 1
-    fi
+  cd "${XIAOZHI_DIR}"
+  export XIAOZHI_VOICE_TEST_ONLY=1
+  export XIAOZHI_PUSH_TO_TALK_ONLY=1
+  exec "${XIAOZHI_PYTHON}" main.py --mode gui "$@"
+}
+
+roufa_cli_dir() {
+  printf '%s\n' "${FT_AGENT_STATE_DIR}/roufa_cli"
+}
+
+run_roufa_cli() {
+  local trajectory_path="${1:-}"
+  local cli_dir=""
+  local stamp=""
+  local session_id=""
+  local execution_id=""
+  local state_path=""
+  local control_path=""
+  local result_path=""
+  # The terminal-only dummy profile is intentionally more visible than the
+  # conservative library defaults.  Every value remains overrideable per run.
+  local roufa_force_n="${FT_ROU_FA_FORCE_N:-10}"
+  local roufa_radius_long_mm="${FT_ROU_FA_RADIUS_LONG_MM:-4}"
+  local roufa_radius_short_mm="${FT_ROU_FA_RADIUS_SHORT_MM:-3}"
+  local roufa_segments_per_circle="${FT_ROU_FA_SEGMENTS_PER_CIRCLE:-16}"
+  local roufa_circles_per_point="${FT_ROU_FA_CIRCLES_PER_POINT:-2}"
+
+  if [[ -z "${trajectory_path}" || "${trajectory_path}" == "-h" || "${trajectory_path}" == "--help" ]]; then
+    cat <<'EOF'
+Usage:
+  ./massage roufa /absolute/path/to/locked_trajectory.json
+
+Runs the force-controlled rubbing action directly, without XiaoZhi or gesture
+monitoring.  The supplied trajectory must be a freshly inspected, locked
+trajectory for the dummy.  Keep the physical emergency stop within reach.
+EOF
+    return 2
   fi
-  echo "启动侧卧双肩对称性检测：只读 RealSense，不会连接或移动机械臂。"
-  exec "${runner}" "$@"
+  if [[ $# -ne 1 ]]; then
+    echo "揉法终端入口只接受一个锁定轨迹文件。" >&2
+    return 2
+  fi
+  if [[ ! -f "${trajectory_path}" ]]; then
+    echo "找不到揉法轨迹文件: ${trajectory_path}" >&2
+    return 1
+  fi
+  if pgrep -f "${XIAOZHI_GUI_PATTERN}" >/dev/null 2>&1; then
+    echo "揉法终端入口要求先退出小智 GUI，避免手势监控与控制状态干扰。" >&2
+    return 1
+  fi
+
+  cli_dir="$(roufa_cli_dir)"
+  stamp="$(date +%Y%m%d-%H%M%S)-$$"
+  session_id="roufa-cli-${stamp}"
+  execution_id="${session_id}-run"
+  state_path="${cli_dir}/current_session.json"
+  control_path="${cli_dir}/current_control.json"
+  result_path="${cli_dir}/results/${execution_id}.json"
+  mkdir -p "${cli_dir}/results"
+  rm -f "${state_path}" "${control_path}"
+
+  echo "揉法终端测试：不启动小智或手势监控。"
+  echo "轨迹: ${trajectory_path}"
+  echo "假人测试配置：力度 ${roufa_force_n}N；椭圆半径 ${roufa_radius_long_mm}×${roufa_radius_short_mm}mm；每点 ${roufa_circles_per_point} 圈；连续绕圈 ${FT_ROU_FA_CIRCLE_DURATION_S:-2.5}s/圈；预检采样 ${roufa_segments_per_circle} 点/圈"
+  echo "急停必须保持可立即触及；如需软件停止，另开终端执行 ./massage roufa-stop"
+  cd "${FAIRINO_DIR}"
+  FT_ROU_FA_ENABLED=1 \
+  FT_ROU_FA_FORCE_N="${roufa_force_n}" \
+  FT_ROU_FA_RADIUS_LONG_MM="${roufa_radius_long_mm}" \
+  FT_ROU_FA_RADIUS_SHORT_MM="${roufa_radius_short_mm}" \
+  FT_ROU_FA_SEGMENTS_PER_CIRCLE="${roufa_segments_per_circle}" \
+  FT_ROU_FA_CIRCLES_PER_POINT="${roufa_circles_per_point}" \
+  exec bash "${FAIRINO_DIR}/run_ft_agent_process_ros2.sh" execute \
+    --session-id "${session_id}" \
+    --execution-id "${execution_id}" \
+    --target auto \
+    --trajectory-path "${trajectory_path}" \
+    --actions rou_fa \
+    --start-stage rou_fa \
+    --state-path "${state_path}" \
+    --control-path "${control_path}" \
+    --result-path "${result_path}"
+}
+
+show_roufa_cli_status() {
+  local state_path="$(roufa_cli_dir)/current_session.json"
+  if [[ ! -f "${state_path}" ]]; then
+    echo "尚无揉法终端会话。"
+    return 1
+  fi
+  sed -n '1,260p' "${state_path}"
+}
+
+stop_roufa_cli() {
+  local cli_dir="$(roufa_cli_dir)"
+  local state_path="${cli_dir}/current_session.json"
+  local control_path="${cli_dir}/current_control.json"
+  if [[ ! -f "${state_path}" ]]; then
+    echo "尚无揉法终端会话，不能发送停止请求。" >&2
+    return 1
+  fi
+  python3 -c '
+import json
+import sys
+from pathlib import Path
+state = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+session_id = state.get("session_id")
+if not session_id:
+    raise SystemExit("揉法终端会话缺少 session_id")
+path = Path(sys.argv[2])
+path.parent.mkdir(parents=True, exist_ok=True)
+tmp = path.with_suffix(path.suffix + ".tmp")
+tmp.write_text(json.dumps({"session_id": session_id, "request": "stop"}, ensure_ascii=False) + "\n", encoding="utf-8")
+tmp.replace(path)
+' "${state_path}" "${control_path}"
+  echo "已请求揉法在下一个安全检查点停止并回当前点悬空位。"
 }
 
 run_calibration() {
@@ -1280,6 +1432,24 @@ EOF
   exec "${PYTHON_BIN}" "${DETECTION_VIEWER}" "${target}" "$@"
 }
 
+run_bladder_check() {
+  case "${1:-}" in
+    help|-h|--help)
+      cat <<'EOF'
+Usage: ./massage bladder-check [--max-frames N]
+
+Automatically match the four reference strips to the four detected
+meridians and show live mean, live max, and cumulative mean in cm.
+The cumulative mean updates and is written to a TXT file every five
+seconds. The file is saved in bladder_check_output/.
+Press q or Esc to quit.
+EOF
+      return 0
+      ;;
+  esac
+  run_detection_viewer back --show-bladder-error "$@"
+}
+
 run_force_monitor() {
   local monitor_script="${FAIRINO_DIR}/force_monitor_gui.py"
   if [[ ! -f "${monitor_script}" ]]; then
@@ -1299,6 +1469,11 @@ run_force_monitor() {
 }
 
 run_gesture_check() {
+  local timing_arg=()
+  if [[ "${1:-}" == "time" ]]; then
+    timing_arg=(--show-time)
+    shift
+  fi
   if [[ ! -x "${XIAOZHI_PYTHON}" ]]; then
     echo "找不到小智 GUI Python 环境: ${XIAOZHI_PYTHON}" >&2
     return 1
@@ -1309,7 +1484,36 @@ run_gesture_check() {
   fi
   echo "启动手势预览：只读 RealSense，不会连接或移动机械臂。"
   cd "${XIAOZHI_DIR}"
-  exec "${XIAOZHI_PYTHON}" -m src.mcp.tools.fairino_massage.gesture_control "$@"
+  exec "${XIAOZHI_PYTHON}" -m src.mcp.tools.fairino_massage.gesture_control "${timing_arg[@]}" "$@"
+}
+
+run_shoulder_check() {
+  local posture="${1}"
+  shift
+  local posture_arg=()
+  local posture_text="侧卧"
+  if [[ "${posture}" == "seated" ]]; then
+    posture_arg=(--seated)
+    posture_text="坐姿"
+  fi
+  local timing_arg=()
+  if [[ "${1:-}" == "time" ]]; then
+    timing_arg=(--show-time)
+    shift
+  fi
+  local runner="${FAIRINO_DIR}/run_shoulder_symmetry.sh"
+  if [[ ! -x "${runner}" ]]; then
+    echo "找不到肩部对称性检测程序: ${runner}" >&2
+    return 1
+  fi
+  if [[ "${1:-}" != "-h" && "${1:-}" != "--help" ]]; then
+    if ! ensure_realsense_attached; then
+      echo "肩部对称性检测启动：RealSense 未就绪。" >&2
+      return 1
+    fi
+  fi
+  echo "启动${posture_text}双肩对称性检测：只读 RealSense，不会连接或移动机械臂。"
+  exec "${runner}" "${posture_arg[@]}" "${timing_arg[@]}" "$@"
 }
 
 main() {
@@ -1344,17 +1548,39 @@ main() {
     gui)
       run_xiaozhi_gui "$@"
       ;;
+    trial-gui)
+      export MASSAGE_TRIAL_MODE=1
+      run_xiaozhi_gui "$@"
+      ;;
+    voice-test)
+      run_voice_test "$@"
+      ;;
     band-demo)
       python3 "${ROOT_DIR}/health/band_demo.py" "$@"
       ;;
     gesture-check)
       run_gesture_check "$@"
       ;;
+    bladder-check)
+      run_bladder_check "$@"
+      ;;
     shoulder-check)
-      run_shoulder_check "$@"
+      run_shoulder_check side-lying "$@"
+      ;;
+    shoulder-check-seated)
+      run_shoulder_check seated "$@"
       ;;
     force-monitor)
       run_force_monitor "$@"
+      ;;
+    roufa)
+      run_roufa_cli "$@"
+      ;;
+    roufa-status)
+      show_roufa_cli_status "$@"
+      ;;
+    roufa-stop)
+      stop_roufa_cli "$@"
       ;;
     calibrate)
       run_calibration "$@"

@@ -265,6 +265,39 @@ class AudioCodec:
 
             devices = sd.query_devices()
 
+            # PortAudio indices can shift after a USB audio device reconnects.
+            # Prefer the configured name when the saved index now names a
+            # different endpoint (or is no longer present).
+            for kind, configured_id, configured_name in (
+                ("input", input_device_id, audio_config.get("input_device_name")),
+                ("output", output_device_id, audio_config.get("output_device_name")),
+            ):
+                name = str(configured_name or "").split(" (")[0]
+                if not name:
+                    continue
+                channels_key = f"max_{kind}_channels"
+                if (isinstance(configured_id, int) and
+                        0 <= configured_id < len(devices) and
+                        devices[configured_id]["name"] == name and
+                        devices[configured_id][channels_key] > 0):
+                    continue
+                matches = [index for index, device in enumerate(devices)
+                           if device["name"] == name and device[channels_key] > 0]
+                if matches:
+                    logger.warning(
+                        "配置的%s设备索引已变化：%s -> %s (%s)",
+                        "麦克风" if kind == "input" else "扬声器",
+                        configured_id, matches[0], name,
+                    )
+                    if kind == "input":
+                        input_device_id = matches[0]
+                    else:
+                        output_device_id = matches[0]
+                elif kind == "input":
+                    input_device_id = None
+                else:
+                    output_device_id = None
+
             # --- 验证配置中的输入设备 ---
             if input_device_id is not None:
                 try:

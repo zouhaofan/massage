@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DMD-BAK 穴位检测测试器
+Comment=随机抽样评估穴位到经线的定位误差
+Exec=/home/franka/massage/env/.venv/bin/python /home/franka/massage/穴位检测测试器.py
+Path=/home/franka/massage
+Terminal=false
+Icon=applications-science
+Categories=Science;

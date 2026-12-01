@@ -58,6 +58,38 @@ class PendingForceRuntimeTests(unittest.TestCase):
         self.recommendation_store_patcher.stop()
         self.temp_dir.cleanup()
 
+    def test_health_stop_ignores_a_newer_massage_session(self):
+        self.runtime._state.update(session_id="session-new", status="running")
+        self.runtime._save_state_unlocked()
+        with mock.patch.object(self.runtime, "_write_control_unlocked") as write_control:
+            result = asyncio.run(self.runtime.stop(
+                control_source="health_alert:spo2_urgent",
+                expected_session_id="session-old",
+            ))
+        self.assertFalse(result["success"])
+        write_control.assert_not_called()
+        self.assertEqual(json.loads(self.state_path.read_text(encoding="utf-8"))["status"], "running")
+
+    def test_health_stop_writes_stop_control_for_the_active_session(self):
+        async def inline_to_thread(callback, *args):
+            return callback(*args)
+
+        self.runtime._state.update(session_id="session-active", status="running")
+        self.runtime._save_state_unlocked()
+        with mock.patch.object(self.runtime, "_is_worker_alive_unlocked", return_value=True), \
+             mock.patch.object(self.runtime, "_wait_worker_stopped", return_value=True), \
+             mock.patch.object(self.runtime, "_return_robot_home", return_value={"ok": True}), \
+             mock.patch.object(runtime_module.asyncio, "to_thread", side_effect=inline_to_thread):
+            result = asyncio.run(self.runtime.stop(
+                control_source="health_alert:spo2_urgent",
+                expected_session_id="session-active",
+            ))
+        control = json.loads(self.runtime.control_path.read_text(encoding="utf-8"))
+        self.assertTrue(result["success"])
+        self.assertEqual(control["request"], "stop")
+        self.assertEqual(control["source"], "health_alert:spo2_urgent")
+        self.assertEqual(result["state"]["status"], "stopped")
+
     def test_exact_fractional_force_updates_gui_state_immediately(self):
         result = asyncio.run(
             self.runtime.set_pending_force(
@@ -278,6 +310,41 @@ class PendingForceRuntimeTests(unittest.TestCase):
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
             self.assertFalse(runtime_module._execution_lock_held())
 
+    def test_worker_reports_partial_rubbing_without_an_error_or_extra_home_move(self):
+        session_id, execution_id = "session", "execution"
+        self.runtime._state.update(session_id=session_id, execution_id=execution_id, status="running")
+        self.runtime._save_state_unlocked()
+        result_path = self.root / "worker.json"
+        proc = mock.Mock()
+        worker_result = {
+            "ok": False,
+            "execute": {"report": {
+                "status": "partial",
+                "point_failures": [{"point": 7, "stage": "揉法接触不足"}],
+            }},
+        }
+
+        def finish_worker():
+            result_path.write_text(json.dumps(worker_result), encoding="utf-8")
+            return 0
+
+        proc.wait.side_effect = finish_worker
+        with mock.patch.object(
+            self.runtime, "_execution_artifact_paths", return_value=(result_path, self.root / "worker.log")
+        ), mock.patch.object(
+            runtime_module.subprocess, "Popen", return_value=proc
+        ), mock.patch.object(self.runtime, "_return_robot_home") as home:
+            self.runtime._run_actions_worker(
+                session_id, "back", str(self.trajectory_path), ["rou_fa"], 5.0,
+                True, "rou_fa", 0, "", 0, 0, execution_id,
+            )
+
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "stopped")
+        self.assertIn("第7点揉法接触不足", state["message"])
+        self.assertIn("部分完成", runtime_module._status_summary(state))
+        home.assert_not_called()
+
     def test_timeout_termination_signals_the_worker_process_group(self):
         proc = mock.Mock()
         proc.wait.return_value = 0
@@ -296,6 +363,19 @@ class PendingForceRuntimeTests(unittest.TestCase):
 
 
 class NumberPropertyTests(unittest.TestCase):
+    def test_rou_fa_is_explicit_optional_action_not_part_of_all(self):
+        self.assertEqual(runtime_module._normalize_massage_actions("rou_fa"), ["rou_fa"])
+        self.assertNotIn("rou_fa", runtime_module._normalize_massage_actions("all"))
+
+    def test_rou_fa_uses_its_own_baseline_before_bmi_is_applied(self):
+        baseline = runtime_module._default_force_target_n(
+            {"target": "back", "default_force_target_n": 42.0},
+            "back",
+            ["rou_fa"],
+        )
+
+        self.assertEqual(baseline, runtime_module.ROU_FA_FORCE_N)
+
     def test_number_property_preserves_fractional_force(self):
         properties = PropertyList([Property("target_force_n", PropertyType.NUMBER)])
 

@@ -7,3 +7,11 @@ MediaPipe Gesture Recognizer
 https://developers.google.com/edge/mediapipe/solutions/vision/gesture_recognizer?utm_source=chatgpt.com
 https://developers.google.com/edge/mediapipe/solutions/vision/gesture_recognizer/python?utm_source=chatgpt.com
 https://google-ai-edge.github.io/mediapipe-samples-web/?utm_source=chatgpt.com
+
+
+https://onlinelibrary.wiley.com/doi/abs/10.1002/cnm.3776
+https://pmc.ncbi.nlm.nih.gov/articles/PMC13586220/
+|  |  |  |
+|---|---|---|
+| Liu 等人的背部穴位数据 | 秦建华：jianhua7@sina.com。该论文明确写明数据可向通讯作者合理申请。 | 论文作者及数据声明 |
+| Yang 等人的背部 RGB-D、84 穴位数据 | 谢耀钦：yq.xie@siat.ac.cn。论文写明可向通讯作者合理申请；邮箱见其机构主页。 | 论文数据声明 |

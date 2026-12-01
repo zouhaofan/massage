@@ -110,6 +110,9 @@ class UIPlugin(Plugin):
             if text := message.get("text"):
                 # 如果是用户语音输入(stt)，应用文本纠正
                 if msg_type == "stt":
+                    if getattr(self.app, "voice_test_only", False):
+                        await self.display.update_text(text)
+                        return
                     config = ConfigManager.get_instance()
                     # 检查是否应该隐藏用户输入
                     if should_hide_user_input(config):
@@ -161,6 +164,11 @@ class UIPlugin(Plugin):
         """
         发送文本到服务端.
         """
+        if getattr(self.app, "voice_test_only", False):
+            self.app.authorize_user_interaction("text-input")
+            if await self.app.connect_protocol():
+                await self.app.protocol.send_wake_word_detected(text)
+            return
         if hasattr(self.app, "handle_health_user_text") and await self.app.handle_health_user_text(text):
             return
         self.app.authorize_user_interaction("text-input")

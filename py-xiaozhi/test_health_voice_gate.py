@@ -1,8 +1,14 @@
 import time
 import asyncio
+import sys
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "health"))
 
 from src.application import Application, reports_acute_symptom
 from src.constants.constants import DeviceState
@@ -15,6 +21,7 @@ class HealthVoiceGateTests(unittest.TestCase):
 
     def make_app(self):
         app = object.__new__(Application)
+        app.voice_test_only = False
         app._health_speech_deadline = time.monotonic() + 20
         app._health_speech_active = False
         app._health_tts_sentence_seen = False
@@ -95,12 +102,13 @@ class HealthVoiceGateTests(unittest.TestCase):
         app.protocol.send_wake_word_detected.assert_not_awaited()
 
     def test_all_gui_announcements_have_approved_recordings(self):
-        from health.gui.model import IDLE_ALERT_TEXT
+        from health.vital_alerts import VitalAlertEngine
         from health.voice_assets import ALERT_SPEECH, alert_audio_path
 
-        self.assertEqual(set(IDLE_ALERT_TEXT), set(ALERT_SPEECH))
-        for key, (_, speech) in IDLE_ALERT_TEXT.items():
-            self.assertEqual(speech, ALERT_SPEECH[key])
+        for key, speech in ALERT_SPEECH.items():
+            alert = VitalAlertEngine._alert(key, 1)
+            self.assertEqual(alert["message"], speech)
+            self.assertEqual(alert["speech"], speech)
             self.assertEqual(alert_audio_path(speech).name, f"{key}.wav")
 
     def test_approved_voice_plays_local_recording_without_model_request(self):

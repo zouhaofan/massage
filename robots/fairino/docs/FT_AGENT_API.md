@@ -187,6 +187,8 @@ FAIRINO_GESTURE_ENABLE=0 ./massage gui
 
 在开始按摩前，可运行 `./massage gesture-check` 打开纯相机预览，确认画面中的识别标签和
 `[recognized]` 输出。这个命令不连接、不控制机械臂；按 `q` 或 `Esc` 退出。
+运行 `./massage gesture-check time` 可在预览画面逐帧显示识别耗时，并在终端约每秒输出一次识别结果与耗时。耗时从图像预处理开始，到模型识别及关键点兜底判断完成为止，不含相机取帧时间。
+三个带 `time` 的检测命令会把结果与耗时逐行追加到项目根目录的 `recognition_timing/gesture.txt`、`voice.txt`、`shoulder.txt`；手势只记录非 `None` 的识别结果，高低肩每次锁定结果记录一行。可通过 `MASSAGE_TIMING_LOG_DIR` 指定其他目录。
 
 `gesture_recognizer.task` 的内置分类包括 `Closed_Fist`、`Open_Palm` 和 `Thumb_Up`。若相机
 角度让内置分类器对握拳或张掌返回 `None`，系统会使用该识别器同时输出的手部关键点作保守兜底：

@@ -63,6 +63,24 @@ class GestureCommandGateTests(unittest.TestCase):
             "Open_Palm 0.60 landmarks",
         )
 
+    def test_timing_log_skips_missing_gesture_and_appends_valid_results(self):
+        with tempfile.TemporaryDirectory() as temp_dir, mock.patch.dict(
+            "os.environ", {"MASSAGE_TIMING_LOG_DIR": temp_dir}
+        ):
+            monitor = GestureControlMonitor(
+                lambda: {}, lambda _command: True, lambda _status, _message: None,
+                show_timing=True,
+            )
+            monitor._save_timing(None, 10.0)
+            monitor._save_timing("None", 11.0)
+            self.assertFalse(monitor.timing_log_path.exists())
+            monitor._save_timing("Open_Palm", 12.3)
+            monitor._save_timing("Closed_Fist", 13.4)
+            lines = monitor.timing_log_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertIn("识别结果=Open_Palm 检测耗时=12.3 ms", lines[0])
+            self.assertIn("识别结果=Closed_Fist 检测耗时=13.4 ms", lines[1])
+
 
 class GestureRuntimeTests(unittest.TestCase):
     def setUp(self):

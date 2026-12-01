@@ -12,6 +12,8 @@ from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Any
 
+from voice_assets import ALERT_SPEECH
+
 
 def _time(value: Any) -> datetime | None:
     try:
@@ -75,13 +77,13 @@ class VitalAlertEngine:
         oxygen = [valid_vital_value(row, "spo2_percent") for _, row in recent]
         temp = [valid_vital_value(row, "temperature_c") for _, row in recent]
         if continuous and all(value is not None and value <= 88 for value in oxygen):
-            candidates.append(self._alert("spo2_urgent", 3, "血氧持续低于或等于88%，请立即复测并尽快就医。", "血氧持续低于88%，请立即复测并尽快就医。"))
+            candidates.append(self._alert("spo2_urgent", 3))
         elif continuous and all(value is not None and value <= 94 for value in oxygen):
-            candidates.append(self._alert("spo2_watch", 1, "血氧持续低于95%，请检查佩戴并复测。", "血氧持续低于95%，请检查手环佩戴，并确认是否不适。"))
+            candidates.append(self._alert("spo2_watch", 1))
         if continuous and all(value is not None and value <= 35 for value in temp):
-            candidates.append(self._alert("temp_urgent", 3, "手环体温读数持续低于或等于35℃，请立即用体温计复测；如复测仍低或有不适，请及时就医。", "手环体温读数持续低于35℃，请立即用体温计复测；如仍偏低或有不适，请及时就医。"))
+            candidates.append(self._alert("temp_urgent", 3))
         elif continuous and all(value is not None and value >= 38 for value in temp):
-            candidates.append(self._alert("temp_high", 1, "手环体温读数持续达到或超过38℃，请用体温计复测；如确认发热或有不适，请咨询医生。", "手环体温读数持续高于38℃，请立即用体温计复测；如确认发热或有不适，请及时就医。"))
+            candidates.append(self._alert("temp_high", 1))
 
         # Keep searching until six consecutive valid readings are stable, then
         # lock the reference for this monitoring session.
@@ -106,9 +108,9 @@ class VitalAlertEngine:
                 difference = current - baseline
                 local_difference = current - median(earlier_hearts)
                 if difference >= 20 and local_difference >= 20:
-                    candidates.append(self._alert("hr_rise", 1, "心率较个人基线明显升高，请确认是否不适并检查手环佩戴。", "心率较个人基线明显升高，请检查手环佩戴，并确认是否不适。"))
+                    candidates.append(self._alert("hr_rise", 1))
                 elif difference <= -20 and local_difference <= -20:
-                    candidates.append(self._alert("hr_fall", 1, "心率较个人基线明显下降，请确认是否头晕或不适并检查手环佩戴。", "心率较个人基线明显下降，请检查手环佩戴，并确认是否头晕或不适。"))
+                    candidates.append(self._alert("hr_fall", 1))
 
         alert = max(candidates, key=lambda item: item["priority"], default=None)
         if latest_at == self.last_sample_at:
@@ -126,5 +128,6 @@ class VitalAlertEngine:
         return {"alert": alert, "announcement": announcement}
 
     @staticmethod
-    def _alert(key: str, priority: int, message: str, speech: str) -> dict:
-        return {"key": key, "priority": priority, "message": message, "speech": speech}
+    def _alert(key: str, priority: int) -> dict:
+        message = ALERT_SPEECH[key]
+        return {"key": key, "priority": priority, "message": message, "speech": message}

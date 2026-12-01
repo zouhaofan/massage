@@ -6,6 +6,7 @@ motion to :mod:`runtime`, which already owns the safe pause/resume/stop path.
 """
 
 import argparse
+from datetime import datetime
 import os
 import threading
 import time
@@ -157,6 +158,7 @@ class GestureControlMonitor:
         model_path: Optional[Path] = None,
         camera: Optional[str] = None,
         display: Optional[bool] = None,
+        show_timing: bool = False,
     ):
         project_root = Path(__file__).resolve().parents[5]
         self.state_provider = state_provider
@@ -171,6 +173,12 @@ class GestureControlMonitor:
         raw_camera = camera if camera is not None else os.environ.get("FAIRINO_GESTURE_CAMERA", "realsense")
         self.camera = _camera_source(raw_camera)
         self.display = _env_enabled("FAIRINO_GESTURE_DISPLAY", False) if display is None else bool(display)
+        self.show_timing = bool(show_timing)
+        self.timing_log_path = Path(
+            os.environ.get("MASSAGE_TIMING_LOG_DIR", str(project_root / "recognition_timing"))
+        ) / "gesture.txt"
+        self._last_timing_at = 0.0
+        self._last_timing_gesture: Optional[str] = None
         self.min_score = float(os.environ.get("FAIRINO_GESTURE_MIN_SCORE", "0.60"))
         self.gate = GestureCommandGate(
             stable_frames=int(os.environ.get("FAIRINO_GESTURE_STABLE_FRAMES", "3")),
@@ -182,6 +190,16 @@ class GestureControlMonitor:
 
     def stop(self):
         self._stop_event.set()
+
+    def _save_timing(self, gesture: Optional[str], elapsed_ms: float):
+        if not self.show_timing or not gesture or gesture == "None":
+            return
+        self.timing_log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.timing_log_path.open("a", encoding="utf-8") as log_file:
+            log_file.write(
+                f"{datetime.now().astimezone().isoformat(timespec='milliseconds')} "
+                f"识别结果={gesture} 检测耗时={elapsed_ms:.1f} ms\n"
+            )
 
     @staticmethod
     def _top_gesture(result) -> Tuple[Optional[str], float]:
@@ -315,6 +333,7 @@ class GestureControlMonitor:
                         self.status_callback("warning", "手势摄像头读取失败，已停止手势控制")
                         terminal_status_reported = True
                         return
+                    recognition_started = time.perf_counter() if self.show_timing else 0.0
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     timestamp_ms = max(timestamp_ms + 1, int(time.monotonic() * 1000))
                     image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -327,6 +346,16 @@ class GestureControlMonitor:
                         if landmark_gesture is not None:
                             gesture = landmark_gesture
                             used_landmark_fallback = True
+                    if self.show_timing:
+                        recognition_ms = (time.perf_counter() - recognition_started) * 1000.0
+                        logged_gesture = gesture or (raw_gesture if raw_gesture != "None" else None)
+                        self._save_timing(logged_gesture, recognition_ms)
+                        now = time.monotonic()
+                        detected = gesture or raw_gesture or "No hand"
+                        if detected != self._last_timing_gesture or now - self._last_timing_at >= 1.0:
+                            print(f"识别结果: {detected} | 检测耗时: {recognition_ms:.1f} ms", flush=True)
+                            self._last_timing_gesture = detected
+                            self._last_timing_at = now
                     self._report_observation(
                         gesture or raw_gesture,
                         score if not used_landmark_fallback else max(score, self.min_score),
@@ -345,6 +374,8 @@ class GestureControlMonitor:
                         label = self._display_label(gesture, raw_gesture, score, used_landmark_fallback)
                         cv2.putText(frame, label, (16, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
                         cv2.putText(frame, "Fist=pause  ThumbUp=resume  Palm=stop", (16, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1)
+                        if self.show_timing:
+                            cv2.putText(frame, f"Detection: {recognition_ms:.1f} ms", (16, 96), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
                         cv2.imshow(window_name, frame)
                         if (cv2.waitKey(1) & 0xFF) in {27, ord("q")}:
                             self.status_callback("stopped", "手势预览窗口已关闭，手势控制已停止")
@@ -368,6 +399,7 @@ def _diagnostic_main() -> int:
     """Run a camera-only recognizer preview; never sends a robot command."""
     parser = argparse.ArgumentParser(description="FAIRINO MediaPipe hand-gesture preview")
     parser.add_argument("--camera", default=None, help="realsense (default), OpenCV index, or video device path")
+    parser.add_argument("--show-time", action="store_true", help="show per-frame recognition time in the preview and terminal")
     args = parser.parse_args()
 
     def status(status_name: str, message: str):
@@ -383,6 +415,7 @@ def _diagnostic_main() -> int:
         status_callback=status,
         camera=args.camera,
         display=True,
+        show_timing=args.show_time,
     )
     print("手势预览已启动：握拳=暂停，竖拇指=继续，张开手掌=停止；按 q 或 Esc 退出。", flush=True)
     monitor.run()

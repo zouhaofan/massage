@@ -2,6 +2,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from vital_alerts import VitalAlertEngine
+from voice_assets import ALERT_SPEECH, alert_audio_path
 
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -16,6 +17,13 @@ def rows(hearts, oxygen=98, temp=36.5):
 
 
 class VitalAlertTests(unittest.TestCase):
+    def test_every_alert_uses_the_same_gui_and_recorded_voice_text(self):
+        for key in ALERT_SPEECH:
+            alert = VitalAlertEngine._alert(key, 1)
+            self.assertEqual(alert["message"], ALERT_SPEECH[key])
+            self.assertEqual(alert["speech"], alert["message"])
+            self.assertEqual(alert_audio_path(alert["speech"]).name, f"{key}.wav")
+
     def test_spo2_escalates_once_and_invalid_interrupts_streak(self):
         engine = VitalAlertEngine()
         samples = rows([75] * 6, 94)

@@ -58,6 +58,7 @@ class GuiDisplayModel(QObject):
             "point_text": "0 / 0",
             "progress_value": 0.0,
             "force_text": "-",
+            "live_force_text": "-- N",
             "worker_text": "未运行",
             "updated_at": "-",
             "message": "就绪，等待语音指令",
@@ -202,6 +203,8 @@ class GuiDisplayModel(QObject):
             "dian_jin": "点筋",
             "fen_jin": "分筋",
             "shun_jin": "顺筋",
+            "rou_fa": "揉法",
+            "ellipse": "连续揉动",
             "prepare": "准备",
             "start": "启动中",
             "move_to_hover": "贴近悬空位",
@@ -217,6 +220,7 @@ class GuiDisplayModel(QObject):
         labels = {
             "point_actions": "点筋 / 分筋",
             "shun_jin": "顺筋",
+            "rou_fa": "揉法",
             "completed": "已完成",
         }
         return labels.get(str(stage or "").strip(), str(stage or "-"))
@@ -258,6 +262,11 @@ class GuiDisplayModel(QObject):
         """
         state = state or {}
         status = str(state.get("status") or "idle")
+        session_id = str(state.get("session_id") or "")
+        if session_id != getattr(self, "_live_force_session_id", "") or status not in {"running", "pausing", "stopping"}:
+            self._set_massage_state({"live_force_text": "-- N"})
+        self._live_force_session_id = session_id
+        self._live_force_active = status in {"running", "pausing", "stopping"}
         target_label = str(state.get("target_label") or "未选择")
         point_count = int(state.get("point_count") or 0)
         current_index = int(state.get("current_point_index") or 0)
@@ -300,6 +309,10 @@ class GuiDisplayModel(QObject):
             force_text = str(force)
 
         status_label = self._label_status(status)
+        execute_result = (state.get("last_result") or {}).get("execute") or {}
+        partial = completed_and_stopped and (execute_result.get("report") or {}).get("status") == "partial"
+        if partial:
+            status_label = "部分完成"
         message = str(state.get("message") or "就绪，等待语音指令")
         worker_alive = bool(state.get("worker_alive"))
         worker_text = "运行中" if worker_alive or status in {"detecting", "running", "pausing", "stopping"} else "未运行"
@@ -307,7 +320,7 @@ class GuiDisplayModel(QObject):
         self._set_massage_state(
             {
                 "robot_status_text": "已连接" if self._is_connected else "未连接",
-                "robot_status_color": self._status_color(status),
+                "robot_status_color": "#D9822B" if partial else self._status_color(status),
                 "status_badge_text": status_label,
                 "task_title": f"{target_label} · {status_label}" if target_label != "未选择" else f"按摩机器人 · {status_label}",
                 "target_label": target_label,
@@ -366,6 +379,17 @@ class GuiDisplayModel(QObject):
     @pyqtProperty(str, notify=massageStateChanged)
     def massageForceText(self):
         return self._massage_value("force_text")
+
+    def update_live_force(self, force_n):
+        if not getattr(self, "_live_force_active", False) or force_n is None:
+            text = "-- N"
+        else:
+            text = f"{float(force_n):.2f} N"
+        self._set_massage_state({"live_force_text": text})
+
+    @pyqtProperty(str, notify=massageStateChanged)
+    def massageLiveForceText(self):
+        return self._massage_value("live_force_text")
 
     @pyqtProperty(str, notify=massageStateChanged)
     def massageWorkerText(self):

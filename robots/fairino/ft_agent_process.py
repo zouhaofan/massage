@@ -410,12 +410,14 @@ def hold_detection_preview(args, result):
             pass
 
 
-def run_execute(args):
+def run_execute(args, recorder=None):
     target = args.target
     if target == "auto":
         target = ft_agent_api.infer_massage_target_from_trajectory(args.trajectory_path)
 
     api = ft_agent_api.FTMassageAgentInterface(target)
+    if recorder is not None:
+        api.demo.force_trial_recorder = recorder
     try:
         load_result = api.load_trajectory(args.trajectory_path)
         if not load_result.get("ok"):
@@ -610,6 +612,7 @@ def build_parser():
     execute.add_argument("--result-path", required=True)
     execute.add_argument("--force-target-n", type=float, default=None)
     execute.add_argument("--force-target-override", action="store_true")
+    execute.add_argument("--force-trial-directory", type=Path)
 
     return parser
 
@@ -626,7 +629,17 @@ def main(argv=None):
         hold_detection_preview(args, result)
         return 0
     elif args.command == "execute":
-        result = run_execute(args)
+        if args.force_trial_directory is None:
+            result = run_execute(args)
+        else:
+            from force_trial_recording import ForceTrialRecorder
+
+            recorder = ForceTrialRecorder(args.force_trial_directory)
+            result = run_execute(args, recorder)
+            try:
+                result["force_trial_recording"] = recorder.finish(result)
+            except OSError as exc:
+                result["force_trial_recording"] = {"capture_errors": [str(exc)]}
     else:
         parser.error(f"unknown command: {args.command}")
 

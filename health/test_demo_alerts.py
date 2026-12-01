@@ -12,6 +12,7 @@ from PyQt5.QtCore import QCoreApplication
 from vital_alerts import VitalAlertEngine
 from storage import HealthStore
 from data_source import ActiveSource
+from voice_assets import ALERT_SPEECH
 
 
 class DemoAlertTests(unittest.TestCase):
@@ -118,6 +119,10 @@ class DemoAlertTests(unittest.TestCase):
             with patch.object(gui_model, "DATABASE_PATH", database), patch.object(gui_model, "BODY_METRICS_PATH", root / "body.json"), patch.object(gui_model, "SETTINGS_PATH", root / "settings.json"), patch.object(gui_model.HealthGuiModel, "_receiver_status", return_value={"running": True, "text": "演示数据"}):
                 model = gui_model.HealthGuiModel()
                 model._session_started = datetime.now(timezone.utc) - timedelta(minutes=2)
+                announcements = []
+                stop_requests = []
+                model.alertRaised.connect(lambda speech, priority: announcements.append((speech, priority)))
+                model.stopMassageRequested.connect(lambda session, key: stop_requests.append((session, key)))
                 try:
                     for index, (key, scenario) in enumerate(demo_alerts.SCENARIOS.items()):
                         demo_alerts.write_scenario(database, key)
@@ -127,6 +132,12 @@ class DemoAlertTests(unittest.TestCase):
                         self.assertEqual(model.statusLabel, scenario.quality, key)
                         actual = (model._state.get("physiological_alert") or {}).get("key")
                         self.assertEqual(actual, scenario.alert_key, key)
+                        if scenario.alert_key:
+                            self.assertEqual(model.alertMessage, ALERT_SPEECH[scenario.alert_key], key)
+                            self.assertEqual(announcements[-1][0], model.alertMessage, key)
+                            self.assertEqual(stop_requests[-1], (f"demo-test-{index}", scenario.alert_key), key)
+                        else:
+                            self.assertFalse(stop_requests and stop_requests[-1][0] == f"demo-test-{index}", key)
                 finally:
                     model._timer.stop()
 

@@ -66,6 +66,16 @@ async def start_shun_jin(args: Dict[str, Any]) -> str:
     return _dumps_result(result)
 
 
+async def start_rou_fa(args: Dict[str, Any]) -> str:
+    runtime = get_runtime()
+    result = await runtime.start(
+        actions="rou_fa",
+        target=args.get("target") or "auto",
+        trajectory_path=args.get("trajectory_path") or "",
+    )
+    return _dumps_result(result)
+
+
 async def adjust_force(args: Dict[str, Any]) -> str:
     runtime = get_runtime()
     result = await runtime.adjust_force(

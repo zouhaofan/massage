@@ -10,6 +10,7 @@ from .tools import (
     resume_massage,
     set_pending_force,
     start_massage,
+    start_rou_fa,
     start_shun_jin,
     stop_massage,
 )
@@ -45,7 +46,6 @@ class FairinoMassageToolsManager:
                     detect_meridian,
                 )
             )
-
             start_props = PropertyList(
                 [
                     Property("actions", PropertyType.STRING, default_value="all"),
@@ -92,6 +92,14 @@ class FairinoMassageToolsManager:
                     "【FAIRINO只执行顺筋别名】与 self.fairino_massage.shunjin 相同。用户要求只做顺筋或检查顺筋贴合时调用本工具。",
                     shun_props,
                     start_shun_jin,
+                )
+            )
+            add_tool(
+                (
+                    "self.fairino_massage.roufa",
+                    "【FAIRINO只执行揉法】用户明确说“开始揉法、开始按揉、只做揉法”时调用。仅使用当前已检测保存的轨迹；常规环境默认安全禁用，`./massage gui` 的已验证假人测试配置会显式启用。未完成现场验证时不得用于人体。",
+                    shun_props,
+                    start_rou_fa,
                 )
             )
 

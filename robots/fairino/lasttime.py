@@ -138,6 +138,7 @@ def _estimate_patch_plane_normal_camera(
     radius_px=PLANE_FIT_RADIUS_PX,
     step_px=PLANE_FIT_STEP_PX,
     min_points=PLANE_FIT_MIN_POINTS,
+    diagnostics=None,
 ):
     points = []
     for du in range(-int(radius_px), int(radius_px) + 1, max(1, int(step_px))):
@@ -147,15 +148,20 @@ def _estimate_patch_plane_normal_camera(
                 continue
             points.append(np.asarray(p3, dtype=np.float64))
 
+    if diagnostics is not None:
+        diagnostics["sample_count"] = len(points)
     if len(points) < max(3, int(min_points)):
         return None
 
     arr = np.asarray(points, dtype=np.float64)
     center = np.mean(arr, axis=0)
     try:
-        _, _, vh = np.linalg.svd(arr - center, full_matrices=False)
+        _, singular_values, vh = np.linalg.svd(arr - center, full_matrices=False)
     except Exception:
         return None
+    if diagnostics is not None:
+        diagnostics["rms_mm"] = float(singular_values[-1] * 1000.0 / math.sqrt(len(points)))
+        diagnostics["singular_values_mm"] = (singular_values * 1000.0).tolist()
     return _normalize_vec(vh[-1])
 
 
@@ -187,6 +193,31 @@ def _smooth_unit_vectors(vectors, window=PLANE_NORMAL_SMOOTH_WINDOW):
             avg = -avg
         out.append(avg)
     return out
+
+
+def _smooth_contact_normals(vectors, points_robot_mm, camera_origin_mm):
+    """Smooth fitted contact directions without reversing the surface side."""
+    smoothed = _smooth_unit_vectors(vectors)
+    corrected = []
+    for index, (raw, smooth, point) in enumerate(
+        zip(vectors, smoothed, points_robot_mm)
+    ):
+        raw = np.asarray(raw, dtype=np.float64)
+        smooth = np.asarray(smooth, dtype=np.float64)
+        to_camera = None
+        if camera_origin_mm is not None:
+            to_camera = _normalize_vec(
+                np.asarray(camera_origin_mm, dtype=np.float64)
+                - np.asarray(point, dtype=np.float64)
+            )
+        if float(np.dot(smooth, raw)) <= 0.0 or (
+            to_camera is not None and float(np.dot(smooth, to_camera)) >= 0.0
+        ):
+            smoothed[index] = raw
+            corrected.append(index + 1)
+    if corrected:
+        print(f"[Normal] 平滑方向反转，恢复原始法向点: {corrected}")
+    return smoothed
 
 
 def _build_split_axis(tool_z_unit, tangent_unit):
@@ -687,13 +718,17 @@ class LastTimeDemo:
         self.camera_origin_mm = _camera_origin_mm_from_matrix(self.detector.camera_to_robot)
 
         tool_z_units = []
+        normal_diagnostics = []
         normal_ok_count = 0
         for idx, (pixel, point_robot_mm) in enumerate(zip(valid_pixels, points_robot_mm)):
+            fit = {"source": "fallback"}
+            normal_diagnostics.append(fit)
             normal_cam = _estimate_patch_plane_normal_camera(
                 self.detector,
                 self.stable_depth_frame,
                 pixel[0],
                 pixel[1],
+                diagnostics=fit,
             )
             if normal_cam is None:
                 tool_z_units.append(_fallback_tool_z_axis(point_robot_mm, self.camera_origin_mm))
@@ -710,9 +745,14 @@ class LastTimeDemo:
                     outward_robot = -outward_robot
 
             tool_z_units.append(-outward_robot)
+            fit["source"] = "plane"
             normal_ok_count += 1
 
-        tool_z_units = _smooth_unit_vectors(tool_z_units)
+        for fit, raw in zip(normal_diagnostics, tool_z_units):
+            fit["raw_tool_z_unit"] = raw.tolist()
+        tool_z_units = _smooth_contact_normals(
+            tool_z_units, points_robot_mm, self.camera_origin_mm
+        )
 
         frames = []
         for idx, point_robot_mm in enumerate(points_robot_mm):
@@ -740,6 +780,7 @@ class LastTimeDemo:
                     "pixel": valid_pixels[idx],
                     "point_mm": point_robot_mm.tolist(),
                     "tool_z_unit": tool_z_unit.tolist(),
+                    "normal_fit": normal_diagnostics[idx],
                     "split_axis_unit": split_axis_unit.tolist(),
                     "base_pose": base_pose,
                 }

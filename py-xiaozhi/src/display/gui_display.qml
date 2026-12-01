@@ -16,6 +16,63 @@ Rectangle {
     signal sendButtonClicked(string text)
     signal settingsButtonClicked()
     signal shoulderCheckClicked()
+    signal startForceTrial(string action, string participant, int trialNumber, string target, bool pilot)
+    signal stopForceTrial()
+    property string trialMessage: ""
+
+    Dialog {
+        id: trialDialog
+        anchors.centerIn: parent
+        width: 360
+        title: "记录真人力控试验"
+        modal: true
+
+        contentItem: ColumnLayout {
+            spacing: 10
+            Label { text: "受试者编号" }
+            TextField { id: trialParticipant; Layout.fillWidth: true; placeholderText: "例如 P01" }
+            Label { text: "按摩手法" }
+            ComboBox {
+                id: trialAction
+                Layout.fillWidth: true
+                textRole: "label"
+                model: forceTrialRubbingEnabled
+                    ? [{label: "点筋", key: "dian_jin"}, {label: "分筋", key: "fen_jin"},
+                       {label: "顺筋", key: "shun_jin"}, {label: "揉法", key: "rou_fa"}]
+                    : [{label: "点筋", key: "dian_jin"}, {label: "分筋", key: "fen_jin"},
+                       {label: "顺筋", key: "shun_jin"}]
+            }
+            Label { text: "本手法试次" }
+            SpinBox { id: trialNumber; from: 1; to: 15; editable: true }
+            Label { text: "本次已核准目标力（N）" }
+            TextField {
+                id: trialTarget
+                Layout.fillWidth: true
+                inputMethodHints: Qt.ImhFormattedNumbersOnly
+                placeholderText: "按现场方案填写"
+            }
+            CheckBox { id: trialPilot; text: "试采，单独保存"; checked: true }
+            CheckBox { id: trialConfirmed; text: "已核对轨迹和本次试验条件" }
+            RowLayout {
+                Button { text: "取消"; onClicked: trialDialog.reject() }
+                Button {
+                    text: "确认并开始本次"
+                    enabled: trialConfirmed.checked && trialParticipant.text.trim().length > 0
+                             && trialTarget.text.trim().length > 0
+                    onClicked: {
+                        root.startForceTrial(trialAction.model[trialAction.currentIndex].key,
+                                             trialParticipant.text, trialNumber.value, trialTarget.text, trialPilot.checked)
+                        trialDialog.accept()
+                    }
+                }
+            }
+        }
+
+        onOpened: {
+            trialConfirmed.checked = false
+            trialTarget.text = ""
+        }
+    }
     signal titleMinimize()
     signal titleClose()
     signal titleDragStart(real mouseX, real mouseY)
@@ -622,9 +679,11 @@ Rectangle {
                         }
                     }
 
-                    RowLayout {
+                    GridLayout {
                         Layout.fillWidth: true
-                        spacing: 8
+                        columns: 2
+                        rowSpacing: 8
+                        columnSpacing: 8
 
                         Rectangle {
                             Layout.fillWidth: true
@@ -668,6 +727,21 @@ Rectangle {
                                 spacing: 2
                                 Text { text: "目标力度"; font.pixelSize: 11; color: "#64748b"; font.family: "PingFang SC, Microsoft YaHei UI" }
                                 Text { text: displayModel ? displayModel.massageForceText : "-"; font.pixelSize: 15; font.weight: Font.Bold; color: "#172033"; font.family: "PingFang SC, Microsoft YaHei UI"; elide: Text.ElideRight; Layout.fillWidth: true }
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 56
+                            radius: 8
+                            color: "#eef8f5"
+                            border.color: "#bfe5db"
+                            ColumnLayout {
+                                anchors.fill: parent
+                                anchors.margins: 8
+                                spacing: 2
+                                Text { text: "实时力度"; font.pixelSize: 11; color: "#0b6b5e"; font.family: "PingFang SC, Microsoft YaHei UI" }
+                                Text { text: displayModel ? displayModel.massageLiveForceText : "-- N"; font.pixelSize: 15; font.weight: Font.Bold; color: "#0b6b5e"; font.family: "PingFang SC, Microsoft YaHei UI"; elide: Text.ElideRight; Layout.fillWidth: true }
                             }
                         }
                     }
@@ -856,7 +930,7 @@ Rectangle {
                         Text { text: "点位"; font.pixelSize: 11; color: "#64748b"; font.family: "PingFang SC, Microsoft YaHei UI" }
                         Text { text: displayModel ? displayModel.massagePointText : "0 / 0"; font.pixelSize: 11; color: "#1f2a37"; font.family: "PingFang SC, Microsoft YaHei UI"; elide: Text.ElideRight; Layout.fillWidth: true }
 
-                        Text { text: "力度"; font.pixelSize: 11; color: "#64748b"; font.family: "PingFang SC, Microsoft YaHei UI" }
+                        Text { text: "目标力度"; font.pixelSize: 11; color: "#64748b"; font.family: "PingFang SC, Microsoft YaHei UI" }
                         Text { text: displayModel ? displayModel.massageForceText : "-"; font.pixelSize: 11; color: "#1f2a37"; font.family: "PingFang SC, Microsoft YaHei UI"; elide: Text.ElideRight; Layout.fillWidth: true }
 
                         Text { text: "进程"; font.pixelSize: 11; color: "#64748b"; font.family: "PingFang SC, Microsoft YaHei UI" }
@@ -1226,7 +1300,16 @@ Rectangle {
                     }
 
                     Button {
+                        visible: forceTrialMode
+                        text: "记录并开始"
+                        Layout.preferredWidth: 112
+                        Layout.preferredHeight: 30
+                        onClicked: trialDialog.open()
+                    }
+
+                    Button {
                         id: quickStart
+                        visible: !forceTrialMode
                         Layout.preferredWidth: 96
                         Layout.preferredHeight: 30
                         text: "开始按摩"
@@ -1237,6 +1320,7 @@ Rectangle {
 
                     Button {
                         id: quickShunJin
+                        visible: !forceTrialMode
                         Layout.preferredWidth: 96
                         Layout.preferredHeight: 30
                         text: "顺筋按摩"
@@ -1247,6 +1331,7 @@ Rectangle {
 
                     Button {
                         id: quickRouFa
+                        visible: !forceTrialMode
                         Layout.preferredWidth: 76
                         Layout.preferredHeight: 30
                         text: "揉法"
@@ -1257,6 +1342,7 @@ Rectangle {
 
                     Button {
                         id: quickPause
+                        visible: !forceTrialMode
                         Layout.preferredWidth: 84
                         Layout.preferredHeight: 30
                         text: "暂停"
@@ -1267,6 +1353,7 @@ Rectangle {
 
                     Button {
                         id: quickResume
+                        visible: !forceTrialMode
                         Layout.preferredWidth: 84
                         Layout.preferredHeight: 30
                         text: "继续"
@@ -1282,7 +1369,10 @@ Rectangle {
                         text: "停止"
                         background: Rectangle { color: quickStop.pressed ? "#fde2e2" : (quickStop.hovered ? "#fff0f0" : "#fff5f5"); radius: 8; border.color: "#f4b8b8" }
                         contentItem: Text { text: quickStop.text; font.pixelSize: 12; color: "#b42323"; font.family: "PingFang SC, Microsoft YaHei UI"; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
-                        onClicked: root.quickCommand("停止按摩")
+                        onClicked: {
+                            if (forceTrialMode) root.stopForceTrial()
+                            else root.quickCommand("停止按摩")
+                        }
                     }
 
                     Button {
@@ -1297,7 +1387,8 @@ Rectangle {
 
                     Text {
                         Layout.fillWidth: true
-                        text: displayModel ? displayModel.shoulderCheckMessage : ""
+                        text: forceTrialMode && root.trialMessage
+                              ? root.trialMessage : (displayModel ? displayModel.shoulderCheckMessage : "")
                         font.pixelSize: 10
                         color: "#64748b"
                         elide: Text.ElideRight

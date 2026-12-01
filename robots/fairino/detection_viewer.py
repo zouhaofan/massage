@@ -2,14 +2,21 @@
 """Continuous, vision-only OpenCV viewer for massage target detection."""
 
 import argparse
+import math
 import os
 import sys
+import time
+from datetime import datetime
+from functools import partial
+from pathlib import Path
 
 import cv2
 import numpy as np
 import torch
 
 import ft
+from back_label_check import BackLabelDetector, CumulativeErrorAverage, match_label_strips, measure_label_error_cm
+from back_label_panel import BackLabelPanel, LABEL_BGR, LINE_BGR, LINE_NAMES, POINT_BGR
 from lasttime import LinearMeridianDetector, MeridianLineStabilizer, PointSmoother
 
 
@@ -34,6 +41,10 @@ TARGET_DISPLAY_NAMES = {
     "leg": "thigh",
     "leg_inner": "thigh-inner",
 }
+
+BLADDER_ERROR_DIR = Path(__file__).resolve().parents[2] / "bladder_check_output"
+BACK_SAMPLE_COLOR_CHANGE_FRAMES = 3
+BACK_SAMPLE_COLOR_MAX_STEP_PX = 12.0
 
 
 def normalize_view_target(value):
@@ -62,6 +73,11 @@ def build_parser():
         type=int,
         default=None,
         help="exit after N frames; intended for diagnostics",
+    )
+    parser.add_argument(
+        "--show-bladder-error",
+        action="store_true",
+        help="automatically measure four back lines against their reference strips, in cm",
     )
     return parser
 
@@ -129,39 +145,122 @@ def _init_thigh_vision_only(demo):
     print("腿部纯视觉检测初始化完成")
 
 
-def run_back_viewer(demo, max_frames=None):
-    window_name = "Massage Detection - Back"
+def _current_back_lines(analysis):
+    if analysis.get("back_lines_canonical") and analysis["visual_status"] in ("warming", "stable"):
+        return (*analysis["meridian_lines"], *analysis["outer_meridian_lines"])
+    return ()
+
+
+def _debounce_back_samples(analysis, previous):
+    pixels = analysis["back_sample_pixels"]
+    depths = analysis["back_sample_depths"]
+    if len(previous) != len(pixels):
+        previous = [(None, False, 0)] * len(pixels)
+
+    samples = []
+    for pixel, depth, (last_pixel, displayed_valid, pending_frames) in zip(pixels, depths, previous):
+        valid = depth is not None
+        if last_pixel is None or math.dist(last_pixel, pixel) > BACK_SAMPLE_COLOR_MAX_STEP_PX:
+            displayed_valid = valid
+            pending_frames = 0
+        elif valid == displayed_valid:
+            pending_frames = 0
+        else:
+            pending_frames += 1
+            if pending_frames >= BACK_SAMPLE_COLOR_CHANGE_FRAMES:
+                displayed_valid = valid
+                pending_frames = 0
+        samples.append((pixel, displayed_valid, pending_frames))
+    return samples
+
+
+def _write_bladder_error_row(log, elapsed_seconds, means):
+    values = ("N/A" if mean is None else f"{mean:.2f}" for mean in means)
+    log.write("\t".join((str(elapsed_seconds), *values)) + "\n")
+    log.flush()
+
+
+def _draw_label_frame(image, lines, detector, depth_frame, strips, panel, averages, frame_time):
+    matched = match_label_strips(lines, strips)
+    errors = tuple(
+        measure_label_error_cm(detector, depth_frame, label, line)
+        for line, label in zip(lines, matched)
+    )
+    cumulative_means = averages.update(frame_time, errors)
+    view = image.copy()
+    for (start, end), color in zip(lines, LINE_BGR):
+        cv2.line(view, ft._pixel_pt(start), ft._pixel_pt(end), color, 2, cv2.LINE_AA)
+    for label in matched:
+        if label is not None:
+            pixels = np.rint(label).astype(np.int32)
+            cv2.polylines(view, [pixels], False, LABEL_BGR, 2, cv2.LINE_AA)
+    if lines:
+        upper_line = min(lines, key=lambda line: (line[0][1] + line[1][1]) / 2)
+        for point in ft._sample_pixel_line(*upper_line, ft.SAMPLE_POINTS):
+            cv2.circle(view, ft._pixel_pt(point), 4, POINT_BGR, -1, cv2.LINE_AA)
+
+    matched_count = sum(label is not None for label in matched)
+    return panel.draw(view, errors, cumulative_means, matched_count, bool(lines))
+
+
+def run_back_viewer(demo, max_frames=None, error_log=None):
+    show_bladder_error = error_log is not None
+    window_name = "Bladder Meridian - Label Check" if show_bladder_error else "Massage Detection - Back"
     _init_back_vision_only(demo)
     _open_window(window_name)
+    label_detector = BackLabelDetector() if show_bladder_error else None
+    panel = BackLabelPanel() if show_bladder_error else None
+    averages = (
+        CumulativeErrorAverage(len(LINE_BGR), on_publish=partial(_write_bladder_error_row, error_log))
+        if show_bladder_error else None
+    )
     stable_count = 0
     frame_count = 0
+    displayed_samples = []
 
     while True:
         frames = demo.detector.pipeline.wait_for_frames()
         if demo.detector.align is not None:
             frames = demo.detector.align.process(frames)
+        frame_time = time.monotonic()
         depth_frame = frames.get_depth_frame()
         color_frame = frames.get_color_frame()
-        if not depth_frame or not color_frame:
+        if not color_frame or (not depth_frame and not show_bladder_error):
             stable_count = 0
+            if show_bladder_error:
+                averages.update(frame_time, ())
             continue
+        if not depth_frame:
+            depth_frame = None
 
         image = np.asanyarray(color_frame.get_data())
         demo.frame_idx += 1
         analysis = demo._analyze_visual_frame(image)
-        analysis = demo._attach_back_depth_samples(analysis, depth_frame, require_depth=True)
-        ready = bool(analysis.get("visual_motion_ready", False))
-        stable_count = stable_count + 1 if ready else 0
-        status = "READY" if ready else str(analysis.get("visual_status", "search")).upper()
-
-        view = demo._draw_detection_overlay(image, analysis)
-        demo._draw_command_banner(
-            view,
-            [
-                f"VIEW ONLY | back | status={status} | stable={stable_count}",
-                "q / Esc quit | no save | robot disabled",
-            ],
-        )
+        if show_bladder_error:
+            lines = _current_back_lines(analysis)
+            strips = label_detector.update(image, lines)
+            view = _draw_label_frame(
+                image, lines, demo.detector, depth_frame, strips, panel, averages, frame_time,
+            )
+            if frame_count == 0:
+                cv2.resizeWindow(window_name, view.shape[1], view.shape[0])
+        else:
+            analysis = demo._attach_back_depth_samples(analysis, depth_frame, require_depth=True)
+            ready = bool(analysis.get("visual_motion_ready", False))
+            stable_count = stable_count + 1 if ready else 0
+            status = "READY" if ready else str(analysis.get("visual_status", "search")).upper()
+            displayed_samples = _debounce_back_samples(analysis, displayed_samples)
+            view = demo._draw_detection_overlay(
+                image, analysis,
+                displayed_sample_validity=[valid for _, valid, _ in displayed_samples] or None,
+            )
+            demo._draw_command_banner(
+                view,
+                [
+                    f"VIEW ONLY | back | status={status} | stable={stable_count}",
+                    "q / Esc quit | no save | robot disabled",
+                ],
+            )
         frame_count += 1
         if not _show_frame(window_name, view) or _frame_limit_reached(frame_count, max_frames):
             break
@@ -287,7 +386,17 @@ def run(args):
         print("[Viewer] 纯视觉模式：不会保存轨迹，不会连接或移动机械臂。")
         print("[Viewer] 按 q 或 Esc 退出。")
         if args.target == "back":
-            run_back_viewer(demo, max_frames=args.max_frames)
+            if args.show_bladder_error:
+                BLADDER_ERROR_DIR.mkdir(parents=True, exist_ok=True)
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                log_path = BLADDER_ERROR_DIR / f"bladder_error_{timestamp}.txt"
+                with log_path.open("x", encoding="utf-8", newline="\n") as log:
+                    print("测量时间(s)", *(f"{chinese}(cm)" for chinese, _ in LINE_NAMES),
+                          sep="\t", file=log, flush=True)
+                    print(f"[Viewer] 累计均值每 5 秒保存到: {log_path}")
+                    run_back_viewer(demo, max_frames=args.max_frames, error_log=log)
+            else:
+                run_back_viewer(demo, max_frames=args.max_frames)
         else:
             run_thigh_viewer(demo, max_frames=args.max_frames)
         return 0
@@ -302,7 +411,10 @@ def run(args):
 
 
 def main():
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.show_bladder_error and args.target != "back":
+        parser.error("--show-bladder-error requires the back target")
     try:
         return run(args)
     except KeyboardInterrupt:

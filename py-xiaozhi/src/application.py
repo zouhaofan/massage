@@ -145,6 +145,11 @@ class Application:
         # 状态
         self.running = False
         self.protocol = None
+        self.voice_test_only = os.getenv("XIAOZHI_VOICE_TEST_ONLY", "0").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+        self.voice_test_timing = self.voice_test_only and os.getenv("XIAOZHI_VOICE_TEST_TIMING") == "1"
+        self._voice_test_stopped_at = None
 
         # 设备状态（仅主程序改写，插件只读）
         self.device_state = DeviceState.IDLE
@@ -211,13 +216,18 @@ class Application:
             massage_only = os.getenv(
                 "XIAOZHI_MASSAGE_ONLY", "0"
             ).strip().lower() in {"1", "true", "yes", "on"}
-            plugins = [McpPlugin(), IoTPlugin(), AudioPlugin()]
-            if massage_only:
-                logger.info("按摩专用模式已启用，日程提醒插件已禁用")
+            if self.voice_test_only:
+                # Keep audio and UI only: no MCP tools, robot, camera, or IoT plugins.
+                plugins = [AudioPlugin(), UIPlugin(mode=mode), ShortcutsPlugin()]
+                logger.info("语音识别测试模式：按摩、MCP、相机及 IoT 插件均未注册")
             else:
-                plugins.append(CalendarPlugin())
-            plugins.append(UIPlugin(mode=mode))
-            plugins.append(ShortcutsPlugin())
+                plugins = [McpPlugin(), IoTPlugin(), AudioPlugin()]
+                if massage_only:
+                    logger.info("按摩专用模式已启用，日程提醒插件已禁用")
+                else:
+                    plugins.append(CalendarPlugin())
+                plugins.append(UIPlugin(mode=mode))
+                plugins.append(ShortcutsPlugin())
             push_to_talk_only = os.getenv(
                 "XIAOZHI_PUSH_TO_TALK_ONLY", "0"
             ).strip().lower() in {"1", "true", "yes", "on"}
@@ -508,6 +518,8 @@ class Application:
 
     async def start_listening_manual(self) -> None:
         try:
+            if self.voice_test_timing:
+                self._voice_test_stopped_at = None
             ok = await self.connect_protocol()
             if not ok:
                 return
@@ -528,6 +540,8 @@ class Application:
     async def stop_listening_manual(self) -> None:
         try:
             self.authorize_user_interaction("manual-input-stop")
+            if self.voice_test_timing:
+                self._voice_test_stopped_at = time.monotonic()
             await self.protocol.send_stop_listening()
             await self.set_device_state(DeviceState.IDLE)
         except Exception:
@@ -652,6 +666,28 @@ class Application:
             if msg_type == "stt":
                 stt_text = str(json_data.get("text") or "").strip()
                 logger.info("STT文本: %r", stt_text)
+                if self.voice_test_only:
+                    display_data = json_data
+                    if self.voice_test_timing and self._voice_test_stopped_at is not None:
+                        elapsed_ms = (time.monotonic() - self._voice_test_stopped_at) * 1000.0
+                        self._voice_test_stopped_at = None
+                        logger.info("语音识别等待耗时: %.1f ms；文本: %s", elapsed_ms, stt_text)
+                        print(f"语音识别等待耗时: {elapsed_ms:.1f} ms | 识别结果: {stt_text}", flush=True)
+                        log_dir = os.getenv("MASSAGE_TIMING_LOG_DIR")
+                        log_path = Path(log_dir) / "voice.txt" if log_dir else Path(__file__).resolve().parents[2] / "recognition_timing" / "voice.txt"
+                        try:
+                            log_path.parent.mkdir(parents=True, exist_ok=True)
+                            clean_text = " ".join(stt_text.split()) or "<空结果>"
+                            with log_path.open("a", encoding="utf-8") as log_file:
+                                log_file.write(
+                                    f"{time.strftime('%Y-%m-%d %H:%M:%S')} "
+                                    f"识别结果={clean_text} 识别等待耗时={elapsed_ms:.1f} ms\n"
+                                )
+                        except OSError as exc:
+                            logger.warning("语音识别耗时写入失败: %s", exc)
+                        display_data = dict(json_data, text=f"{stt_text}\n识别等待耗时: {elapsed_ms:.1f} ms")
+                    self.spawn(self.plugins.notify_incoming_json(display_data), "voice-test:raw_stt")
+                    return
                 if self._health_speech_authorized() and not self._user_interaction_active:
                     # The server may echo the synthetic prompt as STT.  It is
                     # not a user instruction and must never reach tool routing.
@@ -681,6 +717,9 @@ class Application:
                     )
 
             if msg_type == "mcp":
+                if self.voice_test_only:
+                    logger.warning("语音识别测试模式忽略 MCP 消息")
+                    return
                 payload = json_data.get("payload") or {}
                 if (
                     isinstance(payload, dict)

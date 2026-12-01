@@ -17,6 +17,7 @@ robots/fairino/.venv
 !*.site_template.env
 
 # Logs and generated runtime state
+/bladder_check_output/
 *.log
 *.pid
 .ros2_cmd_server.log
@@ -73,3 +74,9 @@ py-xiaozhi/dist/
 py-xiaozhi/logs/
 py-xiaozhi/models/
 py-xiaozhi/src/**/__pycache__/
+
+# Local human force trial data
+/zxq/力控原始数据/
+/zxq/力控汇总/
+/zxq/现场记录.txt
+/zxq/力控试采数据/
