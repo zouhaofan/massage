@@ -62,6 +62,7 @@ cd /path/to/massage
 | `health/` | 手环、串口体重秤和健康告警 | 设备集成及独立验证 |
 | `docs/` | 项目结构、开发说明、论文和专利资料 | 面向开发者的文档入口 |
 | `bone/` | 历史 FAIRINO 和小智运行快照 | 由目录内的启动器独立运行 |
+| `history/trajectories/` | 已归档的历史轨迹和检测截图 | 按原文件名查阅记录 |
 
 详细的依赖链和文件职责见 [项目结构](docs/PROJECT_STRUCTURE.md)，开发、验证和
 安全约束见 [开发指南](docs/DEVELOPMENT.md)。FAIRINO 模块内部说明见

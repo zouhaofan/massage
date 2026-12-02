@@ -19,6 +19,7 @@
 - RealMan/ROS1 Noetic 相关代码和 Docker 容器。
 
 这些环境应在目标机器上重新安装，避免把当前 Linux 二进制环境直接搬到不兼容的系统。
+此前已提交的轨迹和截图可在[历史轨迹归档](../history/trajectories/README.md)中查阅。
 
 ## 推荐目标系统
 
