@@ -6,7 +6,7 @@
 
 - `massage`：顶层启动脚本，默认从当前 `bone/` 根目录定位 FAIRINO、小智和标定文件。
 - `py-xiaozhi/`：小智 GUI、MCP 工具、唤醒词配置、设备配置和本地唤醒词模型。
-- `robots/fairino/`：`ft.py`、语音 agent 包装层、FAIRINO ROS2 工作区、回位姿态、轨迹、状态和模型权重。
+- `robots/fairino/`：`ft.py`、语音 agent 包装层、FAIRINO ROS2 工作区、回位姿态和模型权重。
 - `shared/calibration/`：当前相机到机械臂标定结果。
 - `shared/vision/`：YOLO 姿态模型和检测代码。
 - `shared/third_party/`：背部膀胱经检测使用的 CoTracker 代码。
@@ -14,7 +14,8 @@
 ## 未包含内容
 
 - Python 虚拟环境：`.venv`、`env/.venv`、`py-xiaozhi/.venv-linux`。
-- ROS2 构建缓存：`build/`、`log/`。
+- ROS2 本机构建产物：`build/`、`install/`、`log/`。
+- 运行时生成的轨迹和截图：`ft_locked_trajectory_output/`、`rtmpose_thigh_confirm_output/`。
 - RealMan/ROS1 Noetic 相关代码和 Docker 容器。
 
 这些环境应在目标机器上重新安装，避免把当前 Linux 二进制环境直接搬到不兼容的系统。

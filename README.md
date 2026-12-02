@@ -59,7 +59,9 @@ cd /path/to/massage
 | `py-xiaozhi/` | 小智客户端、GUI和 MCP 集成 | 保留上游结构，业务接口集中在 `fairino_massage` |
 | `shared/calibration/` | 手眼标定程序与设备标定结果 | 标定后有意识地提交 JSON |
 | `shared/vision/` | YOLO 实现和模型资源 | 视觉公共资源 |
+| `health/` | 手环、串口体重秤和健康告警 | 设备集成及独立验证 |
 | `docs/` | 项目结构、开发说明、论文和专利资料 | 面向开发者的文档入口 |
+| `bone/` | 历史 FAIRINO 和小智运行快照 | 由目录内的启动器独立运行 |
 
 详细的依赖链和文件职责见 [项目结构](docs/PROJECT_STRUCTURE.md)，开发、验证和
 安全约束见 [开发指南](docs/DEVELOPMENT.md)。FAIRINO 模块内部说明见
@@ -73,6 +75,8 @@ cd /path/to/massage
   按摩工具，并禁用日程提醒插件。
 - ROS2 `build/`、`install/`、`log/`、Python 虚拟环境、日志和运行状态都是
   本机产物，不应提交到 Git。
+- 穴位检测离线工具从仓库根目录的 `DMD-BAK/` 读取本地数据集。该数据集、
+  `analysis/` 评估结果、`穴位检测结果/`、识别计时和检测截图均保存在本机。
 - `massage_home_pose.json`、`back_line_offset.json` 和
   `shared/calibration/*.json` 是设备相关有效配置，修改后需要单独复核。
 - RTMPose 实现文件为 `rtmpose_detector.py`，`rtmpose.py` 只是命令行入口。

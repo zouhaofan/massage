@@ -18,6 +18,8 @@ robots/fairino/.venv
 
 # Logs and generated runtime state
 /bladder_check_output/
+/recognition_timing/
+/穴位检测结果/
 *.log
 *.pid
 .ros2_cmd_server.log
@@ -30,6 +32,11 @@ robots/fairino/robot_meridian_output/
 robots/fairino/rtmpose_hip_knee_output/
 robots/fairino/rtmpose_thigh_confirm_output/
 robots/fairino/rtmpose_thigh_adjust_output/
+/robots/fairino/shoulder_check_output/
+/bone/robots/fairino/ft_locked_trajectory_output/
+/bone/robots/fairino/robot_meridian_output/
+/bone/robots/fairino/rtmpose_hip_knee_output/
+/bone/robots/fairino/rtmpose_thigh_confirm_output/
 shared/camera/rosbags/
 
 # Backups, scratch files, and large local/runtime artifacts
@@ -40,6 +47,7 @@ shared/camera/rosbags/
 *.db3
 *.pth
 *.pt
+!/shared/vision/yolo11l-pose.pt
 *.onnx
 *.engine
 *.deb
@@ -51,6 +59,9 @@ robots/fairino/fairino_ros2/frcobot_ros2-master/build/
 robots/fairino/fairino_ros2/frcobot_ros2-master/install/
 robots/fairino/fairino_ros2/frcobot_ros2-master/log/
 robots/fairino/fairino_ros2/install.repo-snapshot/
+/bone/robots/fairino/fairino_ros2/frcobot_ros2-master/install/
+/robots/fairino/fairino_ros2/frcobot_ros2-master/symlink_install_manifest.txt
+/bone/robots/fairino/fairino_ros2/frcobot_ros2-master/symlink_install_manifest.txt
 
 # Local metadata from previous tooling
 _meta/
@@ -74,6 +85,13 @@ py-xiaozhi/dist/
 py-xiaozhi/logs/
 py-xiaozhi/models/
 py-xiaozhi/src/**/__pycache__/
+/py-xiaozhi/src/user_functions/fairino/build/
+/bone/py-xiaozhi/.local-libs/
+/bone/shared/third_party/co-tracker/
+
+# Local data for the offline DMD-BAK evaluation tools.
+/DMD-BAK/
+/analysis/
 
 # Local human force trial data
 /zxq/力控原始数据/
