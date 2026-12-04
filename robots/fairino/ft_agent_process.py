@@ -7,6 +7,7 @@ py-xiaozhi's lightweight voice client venv.
 
 import argparse
 import json
+import os
 import traceback
 import time
 from pathlib import Path
@@ -233,6 +234,8 @@ class FileExecutionControl:
             "force_target_n": checkpoint.get("force_target_n", state.get("force_target_n")),
             "message": checkpoint.get("message"),
         }
+        if checkpoint.get("trajectory_path"):
+            updates["trajectory_path"] = checkpoint["trajectory_path"]
 
         control = self._read_control()
         request = self._request_from_control(control)
@@ -411,6 +414,7 @@ def hold_detection_preview(args, result):
 
 
 def run_execute(args, recorder=None):
+    dummy_limit_directory = args.force_trial_directory if args.command == "dummy-limit" else None
     target = args.target
     if target == "auto":
         target = ft_agent_api.infer_massage_target_from_trajectory(args.trajectory_path)
@@ -437,7 +441,7 @@ def run_execute(args, recorder=None):
             return _jsonable(result)
 
         trajectory = load_result.get("trajectory") or {}
-        if args.force_target_n is not None:
+        if args.force_target_n is not None and dummy_limit_directory is None:
             api.demo.set_force_target_n(args.force_target_n, context="会话力度恢复")
             if args.force_target_override:
                 api.demo.session_force_target_n = float(api.demo.force_target_n)
@@ -452,7 +456,7 @@ def run_execute(args, recorder=None):
             trajectory_path=args.trajectory_path,
             point_count=trajectory.get("point_count") or 0,
             force_target_n=trajectory.get("force_target_n"),
-            actions=ft_agent_api.normalize_massage_actions(args.actions),
+            actions=[args.actions] if dummy_limit_directory is not None else ft_agent_api.normalize_massage_actions(args.actions),
             stage=args.start_stage,
             current_action="start",
             current_point_index=_int_value(args.start_point_index),
@@ -472,15 +476,18 @@ def run_execute(args, recorder=None):
             args.state_path,
             args.control_path,
         )
-        execute_result = api.execute_actions(
-            actions=args.actions,
-            control=control,
-            start_stage=args.start_stage,
-            start_point_index=args.start_point_index,
-            start_action=args.start_action,
-            start_repeat_index=args.start_repeat_index,
-            start_step_index=args.start_step_index,
-        )
+        if dummy_limit_directory is not None:
+            execute_result = api.execute_dummy_limit(dummy_limit_directory, control=control)
+        else:
+            execute_result = api.execute_actions(
+                actions=args.actions,
+                control=control,
+                start_stage=args.start_stage,
+                start_point_index=args.start_point_index,
+                start_action=args.start_action,
+                start_repeat_index=args.start_repeat_index,
+                start_step_index=args.start_step_index,
+            )
         result = {
             "ok": bool(execute_result.get("ok")),
             "operation": "execute_loaded_trajectory",
@@ -543,7 +550,7 @@ def run_execute(args, recorder=None):
                 resume_action=None,
                 resume_repeat_index=0,
                 resume_step_index=0,
-                message="按摩动作执行完成，任务已停止",
+                message=report.get("message") or "按摩动作执行完成，任务已停止",
                 last_result=result,
             )
         else:
@@ -596,23 +603,27 @@ def build_parser():
     detect.add_argument("--state-path", default="")
     detect.add_argument("--keep-display", action="store_true")
 
-    execute = sub.add_parser("execute")
-    execute.add_argument("--session-id", required=True)
-    execute.add_argument("--execution-id", default="")
-    execute.add_argument("--target", default="auto")
-    execute.add_argument("--trajectory-path", required=True)
-    execute.add_argument("--actions", default="all")
-    execute.add_argument("--start-stage", default="point_actions")
-    execute.add_argument("--start-point-index", type=int, default=0)
-    execute.add_argument("--start-action", default="")
-    execute.add_argument("--start-repeat-index", type=int, default=0)
-    execute.add_argument("--start-step-index", type=int, default=0)
-    execute.add_argument("--state-path", required=True)
-    execute.add_argument("--control-path", required=True)
-    execute.add_argument("--result-path", required=True)
-    execute.add_argument("--force-target-n", type=float, default=None)
-    execute.add_argument("--force-target-override", action="store_true")
-    execute.add_argument("--force-trial-directory", type=Path)
+    for command in ("execute", "execute-trial", "dummy-limit"):
+        execute = sub.add_parser(command)
+        execute.add_argument("--session-id", required=True)
+        execute.add_argument("--execution-id", default="")
+        execute.add_argument("--target", default="auto")
+        execute.add_argument("--trajectory-path", required=True)
+        execute.add_argument("--actions", default="all")
+        execute.add_argument("--start-stage", default="point_actions")
+        execute.add_argument("--start-point-index", type=int, default=0)
+        execute.add_argument("--start-action", default="")
+        execute.add_argument("--start-repeat-index", type=int, default=0)
+        execute.add_argument("--start-step-index", type=int, default=0)
+        execute.add_argument("--state-path", required=True)
+        execute.add_argument("--control-path", required=True)
+        execute.add_argument("--result-path", required=True)
+        execute.add_argument("--force-target-n", type=float, default=None)
+        execute.add_argument("--force-target-override", action="store_true")
+        if command == "execute":
+            execute.set_defaults(force_trial_directory=None)
+        else:
+            execute.add_argument("--force-trial-directory", type=Path, required=True)
 
     return parser
 
@@ -620,7 +631,7 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command == "execute" and not args.execution_id:
+    if args.command != "detect" and not args.execution_id:
         args.execution_id = f"{args.session_id}-direct"
 
     if args.command == "detect":
@@ -628,10 +639,38 @@ def main(argv=None):
         _write_result(args.result_path, result)
         hold_detection_preview(args, result)
         return 0
-    elif args.command == "execute":
-        if args.force_trial_directory is None:
+    elif args.command in {"execute", "execute-trial", "dummy-limit"}:
+        if args.command != "execute":
+            if os.environ.get("MASSAGE_TRIAL_MODE") != "1":
+                parser.error("限力和力控试验须从独立试验入口启动")
+            trial_state = (Path(__file__).resolve().parent / "ft_agent_state" / "trial").resolve()
+            for path in (args.state_path, args.control_path, args.result_path):
+                if not Path(path).resolve().is_relative_to(trial_state):
+                    parser.error("试验状态、控制和结果文件必须位于独立试验目录")
+        if args.command == "dummy-limit":
+            if args.actions != "dummy_limit_pilot":
+                parser.error("假人限力入口只接受假人限力动作")
+            directory = args.force_trial_directory
+            trial = json.loads((directory / "trial.json").read_text(encoding="utf-8"))
+            if trial.get("action") != args.actions or trial.get("target") != "back":
+                parser.error("假人限力试跑记录不匹配")
+            pilot = trial.get("pilot")
+            level, first = trial.get("requested_target_n"), trial.get("trial_number")
+            if (not isinstance(pilot, bool) or level not in {10, 20, 30, 40, 50}
+                    or type(first) is not int or not 1 <= first <= 10 or (pilot and first != 1)):
+                parser.error("假人限力测试的档位或试次不匹配")
+            _atomic_write_json(directory / ("试次.json" if pilot else "试批.json"), {
+                "设定限力/N": int(level), "试次": first, "测力模式": "dummy", "试跑": pilot,
+                "开始时间": trial.get("started_at", ""),
+            })
+            result = run_execute(args)
+        elif args.command == "execute":
+            if args.actions == "dummy_limit_pilot":
+                parser.error("假人限力测试请使用独立试验入口")
             result = run_execute(args)
         else:
+            if args.actions == "dummy_limit_pilot":
+                parser.error("假人限力测试请使用独立假人限力入口")
             from force_trial_recording import ForceTrialRecorder
 
             recorder = ForceTrialRecorder(args.force_trial_directory)

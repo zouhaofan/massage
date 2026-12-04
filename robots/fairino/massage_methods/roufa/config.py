@@ -16,17 +16,16 @@ class RouFaConfig:
     radius_short_mm: float = 2.0
     segments_per_circle: int = 16
     circles_per_point: int = 1
-    circle_duration_s: float = 2.5
-    motion_speed_percent: float = 3.0
+    circle_duration_s: float = 1.8
+    motion_speed_percent: float = 3.5
     motion_step_mm: float = 5.0
-    transit_speed_percent: float = 3.0
+    transit_speed_percent: float = 4.0
     transit_orientation_step_deg: float = 2.0
-    transit_joint_step_deg: float = 5.0
+    transit_joint_step_deg: float = 6.0
     transit_clearance_mm: float = 20.0
     transit_max_distance_mm: float = 130.0
     transit_max_orientation_deg: float = 50.0
-    tangent_warn_n: float = 8.0
-    tangent_release_n: float = 12.0
+    back_point_gap_limit_mm: float = 100.0
 
     def validate(self) -> None:
         if not 1.0 <= self.force_target_n <= 80.0:
@@ -45,8 +44,8 @@ class RouFaConfig:
             raise ValueError("揉法运动速度必须在 1–5%")
         if not 1.0 <= self.motion_step_mm <= 8.0:
             raise ValueError("揉法单段位移必须在 1–8 mm")
-        if not 1.0 <= self.transit_speed_percent <= 3.0:
-            raise ValueError("揉法高位转场速度必须在 1–3%")
+        if not 1.0 <= self.transit_speed_percent <= 4.0:
+            raise ValueError("揉法高位转场速度必须在 1–4%")
         if not 1.0 <= self.transit_orientation_step_deg <= 3.0:
             raise ValueError("揉法高位转场每段姿态变化必须在 1–3°")
         if not 1.0 <= self.transit_joint_step_deg <= 10.0:
@@ -57,10 +56,8 @@ class RouFaConfig:
             raise ValueError("揉法高位转场距离上限必须在 70–150 mm")
         if not 5.0 <= self.transit_max_orientation_deg <= 60.0:
             raise ValueError("揉法高位转场姿态上限必须在 5–60°")
-        if not 0.0 <= self.tangent_warn_n <= 40.0:
-            raise ValueError("揉法切向力预警阈值必须在 0–40 N")
-        if not self.tangent_warn_n <= self.tangent_release_n <= 40.0:
-            raise ValueError("揉法切向力停止阈值必须在预警阈值至 40 N 之间")
+        if not 0.0 < self.back_point_gap_limit_mm < float("inf"):
+            raise ValueError("揉法背部相邻点间距上限必须是有限正数")
 
 
 def config_from_environment() -> RouFaConfig:
@@ -91,17 +88,20 @@ def config_from_environment() -> RouFaConfig:
         radius_short_mm=_number("FT_ROU_FA_RADIUS_SHORT_MM", 2.0),
         segments_per_circle=_integer("FT_ROU_FA_SEGMENTS_PER_CIRCLE", 16),
         circles_per_point=_integer("FT_ROU_FA_CIRCLES_PER_POINT", 1),
-        circle_duration_s=_number("FT_ROU_FA_CIRCLE_DURATION_S", 2.5),
-        motion_speed_percent=_number("FT_ROU_FA_MOTION_SPEED_PERCENT", 3.0),
+        circle_duration_s=_number("FT_ROU_FA_CIRCLE_DURATION_S", RouFaConfig.circle_duration_s),
+        motion_speed_percent=_number("FT_ROU_FA_MOTION_SPEED_PERCENT", RouFaConfig.motion_speed_percent),
         motion_step_mm=_number("FT_ROU_FA_MOTION_STEP_MM", 5.0),
-        transit_speed_percent=_number("FT_ROU_FA_TRANSIT_SPEED_PERCENT", 3.0),
+        transit_speed_percent=_number("FT_ROU_FA_TRANSIT_SPEED_PERCENT", RouFaConfig.transit_speed_percent),
         transit_orientation_step_deg=_number("FT_ROU_FA_TRANSIT_ORIENTATION_STEP_DEG", 2.0),
-        transit_joint_step_deg=_number("FT_ROU_FA_TRANSIT_JOINT_STEP_DEG", 5.0),
+        transit_joint_step_deg=_number(
+            "FT_ROU_FA_TRANSIT_JOINT_STEP_DEG", RouFaConfig.transit_joint_step_deg,
+        ),
         transit_clearance_mm=_number("FT_ROU_FA_TRANSIT_CLEARANCE_MM", 20.0),
         transit_max_distance_mm=_number("FT_ROU_FA_TRANSIT_MAX_DISTANCE_MM", 130.0),
         transit_max_orientation_deg=_number("FT_ROU_FA_TRANSIT_MAX_ORIENTATION_DEG", 50.0),
-        tangent_warn_n=_number("FT_ROU_FA_TANGENTIAL_WARN_N", 8.0),
-        tangent_release_n=_number("FT_ROU_FA_TANGENTIAL_RELEASE_N", 12.0),
+        back_point_gap_limit_mm=_number(
+            "FT_ROU_FA_BACK_POINT_GAP_LIMIT_MM", RouFaConfig.back_point_gap_limit_mm,
+        ),
     )
     config.validate()
     return config

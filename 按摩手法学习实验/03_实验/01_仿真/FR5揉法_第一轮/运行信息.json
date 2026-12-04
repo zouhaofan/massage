@@ -1,0 +1,80 @@
+{
+  "mujoco": "3.3.7",
+  "numpy": "2.2.6",
+  "step_s": 0.001,
+  "trace_interval_s": 0.005,
+  "trace_keeps_all_pulses": true,
+  "robot_urdf": "robots/fairino/fairino_ros2/frcobot_ros2-master/fairino_description/urdf/fairino5_v6.urdf",
+  "initial_tool_center_m": [
+    0.5147537720847821,
+    -0.03963409627676451,
+    0.1958808588974867
+  ],
+  "tool_radius_m": 0.012,
+  "config": {
+    "sample_time_s": 0.005,
+    "approach_s": 0.35,
+    "loading_s": 1.1,
+    "unloading_s": 0.9,
+    "clear_s": 0.5,
+    "motions": {
+      "DF": {
+        "base_force_N": 10.0,
+        "lateral_rms_N": 2.0,
+        "nominal_period_s": 0.68,
+        "loaded_s": 4.08,
+        "path_size_m": 0.004
+      },
+      "S": {
+        "base_force_N": 10.0,
+        "lateral_rms_N": 0.0,
+        "nominal_period_s": null,
+        "loaded_s": 4.91,
+        "path_size_m": 0.05
+      },
+      "R": {
+        "base_force_N": 10.0,
+        "lateral_rms_N": 3.0,
+        "nominal_period_s": 1.38,
+        "loaded_s": 9.0,
+        "path_size_m": 0.006
+      }
+    },
+    "phase": {
+      "drift_fraction_at_end": 0.32,
+      "cue_delay_s": 0.02,
+      "assumed_delay_s": 0.02,
+      "period_update_weight": 0.65,
+      "phase_correction_rate_per_s": 2.0,
+      "max_frequency_correction_fraction": 0.3,
+      "period_min_relative": 0.65,
+      "period_max_relative": 1.6
+    },
+    "contact": {
+      "stiffness_N_per_m": 5500,
+      "damping_N_s_per_m": 16,
+      "friction_coefficient": 0.28,
+      "friction_transition_m_per_s": 0.01,
+      "surface_amplitude_m": 0.00055,
+      "surface_wavelength_m": 0.036,
+      "normal_gain_m_per_N_s": 0.007,
+      "normal_velocity_limit_m_per_s": 0.025,
+      "planar_response_s": 0.025,
+      "clearance_m": 0.0025,
+      "max_downward_m": 0.009,
+      "approach_clearance_m": 0.0001
+    }
+  },
+  "input_sha256": {
+    "fairino5_v6.urdf": "82640e0e3d204c7d8b87ae7da513542dd1879d2aa1cd6a4ac233090dfb0d104b",
+    "back_posture_seed.json": "a4a32587d7e5df9a4ac6f64355f9c93b6dda8b0e79dd5c9772d4ab9ac55bf388",
+    "仿真配置.json": "b3e1cd0c233e7f92a81d9e4dfb1d6cf4d0d6f261a4ecc55f920feeab1426f5d0",
+    "run_fairino_r_sim.py": "4ec3105b4e4b908c7b54238415d1a257d4850878cad8f35540fa2f9b10cbd0e2",
+    "run_contact_sim.py": "801ce1961274aaec4325f48765d19be02c552c097301e21965f6aca7d54a83d5",
+    "共同相位映射.csv": "4f02e028fa718337259dc051c9d7ec290a6c73df61d7fc2c34dd062583ef755c",
+    "同步后多通道数据.csv": "9cedf3455f49db24494c8cdd0877e23582a4a1a49be0a8d528c7c717eadcfd90",
+    "归一化周期模板.csv": "88ec928d008987e162ab2f329996f3a22f343ff6653ab437f1a9ecb4f9fa498f",
+    "归一化整段参考.csv": "c16a602e6d147ca0fb53dce10d8ba755d35e191e64937cd4fa4dc61b7b4cc1a6",
+    "横向摆幅归一化_模板.csv": "b02cbb6f20803f42b9a40fea1f622648db8f5bc2bd7d6278be4129b358745290"
+  }
+}

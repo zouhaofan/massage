@@ -122,6 +122,23 @@ class MotionCompletionTests(unittest.TestCase):
         proxy.spin_once.assert_not_called()
         proxy.wait_motion_done.assert_not_called()
 
+    def test_unloaded_transit_sends_guarded_mode_on_the_wire(self):
+        proxy = ft.Ros2RobotProxy("test")
+        proxy._servo_interpolation_available = True
+        target = [12.0, 0.0, 0.0, 0.0, 8.0, 0.0]
+        proxy.get_controller_tcp_pose = mock.Mock(side_effect=[[0.0] * 6, target])
+        proxy._call = mock.Mock(return_value=(0, "0"))
+
+        result = proxy.MoveCartInterpolated(
+            target, tool=0, user=0, vel=3.0, controller_feedback=True,
+            retract_force_limits=(3.0, 3.0, 4.5), unloaded_transit=True,
+        )
+
+        self.assertEqual(result, 0)
+        command = proxy._call.call_args.args[0]
+        self.assertTrue(command.startswith("ServoCartSmooth("))
+        self.assertTrue(command.endswith(",3,3,4.5,1)"))
+
     def test_continuous_roufa_command_has_bounded_force_parameters(self):
         robot = mock.Mock()
         robot._call.return_value = (0, "0,1,0.2,3.5,0,0,-10,0,0,0")
@@ -129,14 +146,43 @@ class MotionCompletionTests(unittest.TestCase):
 
         result = controller.continuous_roufa(
             [1.0, 0.0, 0.0], [0.0, 0.0, 1.0],
-            4.0, 3.0, 2.5, -20.0, 15.0, 12.0, "test"
+            4.0, 3.0, 2.5, -20.0, 15.0, "test"
         )
 
         self.assertAlmostEqual(result["normal_correction_mm"], 0.2)
         command = robot._call.call_args.args[0]
         self.assertTrue(command.startswith("ServoCartForceRouFa("))
         self.assertEqual(len(command.removeprefix("ServoCartForceRouFa(").rstrip(")").split(",")), 21)
-        self.assertIn(",12,", command)
+        self.assertEqual(float(command.rstrip(")").split(",")[19]), controller.tangential_force_limit)
+        self.assertEqual(controller.tangential_force_limit, 90.0)
+
+    def test_roufa_at_five_newtons_uses_narrow_force_tolerance(self):
+        robot = mock.Mock()
+        robot._call.return_value = (-2406, "-2406,-1,-2.4,5.4,0,0,-10.1,0,0,0")
+        controller = ft.Ros2ForceController(robot, target_force_n=5.0)
+
+        with self.assertRaisesRegex(RuntimeError, "结束时法向力仍偏离目标"):
+            controller.continuous_roufa(
+                [1.0, 0.0, 0.0], [0.0, 0.0, 1.0],
+                4.0, 3.0, 2.2, -5.0, 5.0, "test",
+            )
+
+        args = robot._call.call_args.args[0].removeprefix("ServoCartForceRouFa(").rstrip(")").split(",")
+        self.assertEqual([float(value) for value in args[11:15]], [5.0, 0.5, 0.4, 1.6])
+
+    def test_roufa_trace_is_delivered_when_a_force_guard_stops_motion(self):
+        robot = mock.Mock()
+        trace = "0;0.040,1,-2405,90,0,0,-1.7,0,0,0,0.2,1,2,3,4,5,6"
+        robot._call.return_value = (-2405, "-2405,-1,0.1,1.3,0,0,-1.7,0,0,0|trial_force|" + trace)
+        controller = ft.Ros2ForceController(robot, target_force_n=5.0)
+        sink = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, "接触力不足或丢失"):
+            controller.continuous_roufa(
+                [1.0, 0.0, 0.0], [0.0, 0.0, 1.0],
+                4.0, 3.0, 2.0, -5.0, 5.0, "test", trace_sink=sink,
+            )
+        self.assertTrue(robot._call.call_args.args[0].endswith(",trial_force)"))
+        sink.assert_called_once_with(-2405, trace)
 
     def test_force_close_check_uses_fresh_feedback(self):
         demo = object.__new__(ft.LastTimeRos2Demo)

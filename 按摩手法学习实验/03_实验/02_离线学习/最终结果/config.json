@@ -1,0 +1,75 @@
+{
+  "scope": "offline only",
+  "primary_data": "curated processed 30 actions",
+  "legacy_selection": "archived fixed parameters, no tuning on new data",
+  "gmm_max_iter": 2000,
+  "seeds": [
+    20260909,
+    20260910,
+    20260911,
+    20260912,
+    20260913,
+    20260914
+  ],
+  "training_optimizer_retry": "initial three legacy starts; if unsuccessful, additional three fixed starts",
+  "training_force_unit_N": 10.0,
+  "heldout_force_condition": "loaded median as known",
+  "training_split": "leave related recording/template groups out; mean within training group",
+  "metrics": "legacy RMSE/central_r/1 N peak-valley prominence after conversion to N",
+  "normalization_transfer": "disjoint lower and higher baseline groups, both directions",
+  "augmentation_ablation": "same measured test targets, same phase estimation fit only on measured training",
+  "all_models": "phase mean plus archived four methods",
+  "inputs_sha256": {
+    "DF_多通道动作.csv": "93a32381ad2117505c086518c5ba814f86886e6ff465e251fadc223cade1fa48",
+    "S_多通道动作.csv": "ca6dc42368f4973bff8f0f6e073a733c56981ce9db89ca0c69a9a16a84b5770d",
+    "R_多通道动作.csv": "99df8d55050a485193fd8b2c4a18ac530fb190f1378f15682a222062859adca5"
+  },
+  "parameters": {
+    "gmr_bpnn_dmp": {
+      "components": 3,
+      "hidden": 4
+    },
+    "gmr_kmp": {
+      "components": 6,
+      "length_scale": 0.01,
+      "lambda": 0.01
+    },
+    "fsr_dmp_two_module": {
+      "components": 6,
+      "hidden": 4,
+      "ridge": 0.001
+    },
+    "fsr_kmp_two_module": {
+      "components": 6,
+      "length_scale": 0.08,
+      "lambda": 0.1,
+      "derivative_weight": 0.25,
+      "ridge": 0.001
+    }
+  },
+  "known_dependencies": {
+    "DF02": "DF02_DF04",
+    "DF04": "DF02_DF04",
+    "DF05": "DF05_DF07",
+    "DF07": "DF05_DF07",
+    "R01": "R01_R08",
+    "R08": "R01_R08",
+    "R02": "R02_R09",
+    "R09": "R02_R09",
+    "R03": "R03_R10",
+    "R10": "R03_R10",
+    "R06": "R06_R07",
+    "R07": "R06_R07"
+  },
+  "software_sha256": {
+    "run_final_massage_suite.py": "3f433b5713e494478c4b6df2a35bcf3bb2400bdb322cd78c93cb5ea719c9e1d1",
+    "run_cycle_sync.py": "c3f7a95ecda67f406ae65e980d2343607d48db6f488b75d70e500979334ad1b9",
+    "run_load_normalization.py": "c0a82e8c547215d4a4b64ae417640ab26c4784eb119b347e4971b90fa4418e40",
+    "run_multichannel_pilot.py": "fd8143788ba8d254b91f40df572f91226293c70f150550950d5d94bb349e494c",
+    "run_unified_retune_v1.py": "5700250777d317ec292875a1715c5075f3fd6c9a3d053adbcd86a35945d7f5fd",
+    "wave_math.py": "e417691ba2c824f5d52320a7e305f5c1189af820f8963d11a60afd4cf3ae68db",
+    "models.py": "c5206a60ec86c77e04875dabcc95a0516a628254431b5e1755b528aa294fb77b",
+    "four_method_models.py": "ecd1e48d660f7f3b1644c355f4bfd77e748c022fb1d51c1eb6eaab57f6773e35",
+    "two_module_fsr.py": "2f59922233556b32e64044e1879f0756012b66d76f5f26f85ada337a98c0087e"
+  }
+}

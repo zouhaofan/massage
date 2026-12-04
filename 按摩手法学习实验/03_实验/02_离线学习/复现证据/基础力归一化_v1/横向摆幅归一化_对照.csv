@@ -1,0 +1,7 @@
+﻿group,method,holdout_groups,centered_lateral_rmse_N_mean,centered_lateral_rmse_N_sd
+DF,fixed_amplitude_N,8,0.4168001159431651,0.14073404153730645
+DF,proportional_to_axial_base,8,0.480369974512237,0.21916665683757489
+DF,independent_lateral_amplitude,8,0.26412268706311925,0.07913337381371881
+R,fixed_amplitude_N,6,0.9475279021693729,0.18854804971431974
+R,proportional_to_axial_base,6,1.13191012018257,0.27743016905938783
+R,independent_lateral_amplitude,6,0.7676885553046208,0.23263541771337537

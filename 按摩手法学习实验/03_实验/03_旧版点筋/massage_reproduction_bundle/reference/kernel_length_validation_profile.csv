@@ -1,0 +1,17 @@
+﻿method,length_scale,best_validation_J,best_parameters,candidate
+gmr_kmp,0.005,0.2755959770300327,"{""components"": 6, ""lambda"": 0.001, ""length_scale"": 0.005}",121
+gmr_kmp,0.01,0.2751605544023305,"{""components"": 6, ""lambda"": 0.01, ""length_scale"": 0.01}",127
+gmr_kmp,0.015,0.2752445107746928,"{""components"": 6, ""lambda"": 0.01, ""length_scale"": 0.015}",132
+gmr_kmp,0.02,0.2753408636502166,"{""components"": 6, ""lambda"": 0.01, ""length_scale"": 0.02}",137
+gmr_kmp,0.04,0.2756858481574533,"{""components"": 6, ""lambda"": 0.01, ""length_scale"": 0.04}",142
+gmr_kmp,0.08,0.2761283039396927,"{""components"": 6, ""lambda"": 0.0001, ""length_scale"": 0.08}",145
+gmr_kmp,0.12,0.276857570934669,"{""components"": 6, ""lambda"": 0.0001, ""length_scale"": 0.12}",150
+gmr_kmp,0.2,0.3847368053937501,"{""components"": 6, ""lambda"": 0.1, ""length_scale"": 0.2}",158
+fsr_kmp_two_module,0.005,0.1072296591356432,"{""components"": 4, ""derivative_weight"": 0.25, ""lambda"": 0.01, ""length_scale"": 0.005, ""ridge"": 0.001}",492
+fsr_kmp_two_module,0.01,0.1068243603846283,"{""components"": 3, ""derivative_weight"": 0.25, ""lambda"": 0.1, ""length_scale"": 0.01, ""ridge"": 0.001}",288
+fsr_kmp_two_module,0.015,0.1067251108135638,"{""components"": 3, ""derivative_weight"": 0.25, ""lambda"": 0.1, ""length_scale"": 0.015, ""ridge"": 0.001}",318
+fsr_kmp_two_module,0.02,0.1067224383173562,"{""components"": 3, ""derivative_weight"": 0.25, ""lambda"": 0.1, ""length_scale"": 0.02, ""ridge"": 0.001}",348
+fsr_kmp_two_module,0.04,0.1075630029321069,"{""components"": 3, ""derivative_weight"": 0.25, ""lambda"": 1.0, ""length_scale"": 0.04, ""ridge"": 0.001}",384
+fsr_kmp_two_module,0.08,0.1010935048328668,"{""components"": 6, ""derivative_weight"": 0.25, ""lambda"": 0.1, ""length_scale"": 0.08, ""ridge"": 0.001}",888
+fsr_kmp_two_module,0.12,0.1917596591739808,"{""components"": 6, ""derivative_weight"": 4.0, ""lambda"": 0.0001, ""length_scale"": 0.12, ""ridge"": 0.01}",905
+fsr_kmp_two_module,0.2,0.3196431912839135,"{""components"": 6, ""derivative_weight"": 1.0, ""lambda"": 0.0001, ""length_scale"": 0.2, ""ridge"": 0.001}",932

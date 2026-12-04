@@ -17,6 +17,7 @@ import torch
 import ft
 from back_label_check import BackLabelDetector, CumulativeErrorAverage, match_label_strips, measure_label_error_cm
 from back_label_panel import BackLabelPanel, LABEL_BGR, LINE_BGR, LINE_NAMES, POINT_BGR
+from depth_exposure import DepthExposure, meter_back
 from lasttime import LinearMeridianDetector, MeridianLineStabilizer, PointSmoother
 
 
@@ -45,6 +46,9 @@ TARGET_DISPLAY_NAMES = {
 BLADDER_ERROR_DIR = Path(__file__).resolve().parents[2] / "bladder_check_output"
 BACK_SAMPLE_COLOR_CHANGE_FRAMES = 3
 BACK_SAMPLE_COLOR_MAX_STEP_PX = 12.0
+BACK_SAMPLE_MEASURED = (0, 255, 0)
+BACK_SAMPLE_NEARBY = (0, 215, 255)
+BACK_SAMPLE_MISSING = (0, 0, 255)
 
 
 def normalize_view_target(value):
@@ -151,26 +155,39 @@ def _current_back_lines(analysis):
     return ()
 
 
-def _debounce_back_samples(analysis, previous):
-    pixels = analysis["back_sample_pixels"]
-    depths = analysis["back_sample_depths"]
+def _back_sample_colors(analysis, depth_frame):
+    colors = []
+    for (u, v), depth in zip(analysis["back_sample_pixels"], analysis["back_sample_depths"]):
+        if depth is not None:
+            colors.append(BACK_SAMPLE_MEASURED)
+            continue
+        patch = ft._depth_patch_stats_from_realsense(depth_frame, u, v, radius_px=2)
+        has_nearby = (
+            patch is not None
+            and patch["valid_count"] >= 8
+            and patch["max_m"] - patch["min_m"] <= 0.02
+        )
+        colors.append(BACK_SAMPLE_NEARBY if has_nearby else BACK_SAMPLE_MISSING)
+    return colors
+
+
+def _debounce_back_samples(pixels, colors, previous):
     if len(previous) != len(pixels):
-        previous = [(None, False, 0)] * len(pixels)
+        previous = [(None, None, None, 0)] * len(pixels)
 
     samples = []
-    for pixel, depth, (last_pixel, displayed_valid, pending_frames) in zip(pixels, depths, previous):
-        valid = depth is not None
+    for pixel, color, (last_pixel, displayed, pending, pending_frames) in zip(pixels, colors, previous):
         if last_pixel is None or math.dist(last_pixel, pixel) > BACK_SAMPLE_COLOR_MAX_STEP_PX:
-            displayed_valid = valid
+            displayed = color
             pending_frames = 0
-        elif valid == displayed_valid:
+        elif color == displayed:
             pending_frames = 0
         else:
-            pending_frames += 1
+            pending_frames = pending_frames + 1 if color == pending else 1
             if pending_frames >= BACK_SAMPLE_COLOR_CHANGE_FRAMES:
-                displayed_valid = valid
+                displayed = color
                 pending_frames = 0
-        samples.append((pixel, displayed_valid, pending_frames))
+        samples.append((pixel, displayed, color, pending_frames))
     return samples
 
 
@@ -204,9 +221,18 @@ def _draw_label_frame(image, lines, detector, depth_frame, strips, panel, averag
 
 
 def run_back_viewer(demo, max_frames=None, error_log=None):
+    _init_back_vision_only(demo)
+    exposure = DepthExposure.from_profile(demo.detector.profile) if error_log is None else None
+    try:
+        _run_back_preview(demo, max_frames, error_log, exposure)
+    finally:
+        if exposure is not None:
+            exposure.restore()
+
+
+def _run_back_preview(demo, max_frames, error_log, exposure):
     show_bladder_error = error_log is not None
     window_name = "Bladder Meridian - Label Check" if show_bladder_error else "Massage Detection - Back"
-    _init_back_vision_only(demo)
     _open_window(window_name)
     label_detector = BackLabelDetector() if show_bladder_error else None
     panel = BackLabelPanel() if show_bladder_error else None
@@ -245,19 +271,24 @@ def run_back_viewer(demo, max_frames=None, error_log=None):
             if frame_count == 0:
                 cv2.resizeWindow(window_name, view.shape[1], view.shape[0])
         else:
+            visual_status = analysis["visual_status"]
             analysis = demo._attach_back_depth_samples(analysis, depth_frame, require_depth=True)
+            meter_back(exposure, visual_status, analysis, frame_time)
             ready = bool(analysis.get("visual_motion_ready", False))
             stable_count = stable_count + 1 if ready else 0
             status = "READY" if ready else str(analysis.get("visual_status", "search")).upper()
-            displayed_samples = _debounce_back_samples(analysis, displayed_samples)
+            displayed_samples = _debounce_back_samples(
+                analysis["back_sample_pixels"], _back_sample_colors(analysis, depth_frame), displayed_samples,
+            )
             view = demo._draw_detection_overlay(
                 image, analysis,
-                displayed_sample_validity=[valid for _, valid, _ in displayed_samples] or None,
+                displayed_sample_colors=[color for _, color, _, _ in displayed_samples],
             )
             demo._draw_command_banner(
                 view,
                 [
                     f"VIEW ONLY | back | status={status} | stable={stable_count}",
+                    "Green: measured | Yellow: nearby depth | Red: missing",
                     "q / Esc quit | no save | robot disabled",
                 ],
             )
@@ -282,6 +313,7 @@ def run_thigh_viewer(demo, max_frames=None):
         ft.THIGH_HEIGHT,
         ft.THIGH_FPS,
         align_depth=ft.THIGH_ALIGN_DEPTH,
+        adaptive_exposure=True,
     )
     _open_window(window_name)
     reader_started = False
@@ -327,6 +359,7 @@ def run_thigh_viewer(demo, max_frames=None):
                     depths,
                     surface_points,
                 )
+                reader.meter_thigh(selection, line_pixels, depths)
                 valid_ratio = sum(depth_m is not None for depth_m in depths) / max(len(depths), 1)
                 stable_count = stable_count + 1 if valid_ratio >= ft.THIGH_MIN_DEPTH_RATIO else 0
 
@@ -353,6 +386,7 @@ def run_thigh_viewer(demo, max_frames=None):
                     ],
                 )
             else:
+                reader.meter_thigh(selection)
                 stable_count = 0
                 ft.draw_thigh_text_box(
                     view,

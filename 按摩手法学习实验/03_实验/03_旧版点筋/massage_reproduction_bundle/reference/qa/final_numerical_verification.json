@@ -1,0 +1,37 @@
+{
+  "status": "PASS",
+  "verified_at": "2026-09-10T18:03:42.850858+00:00",
+  "checks": [
+    {
+      "method": "gmr_bpnn_dmp",
+      "candidate_count": 4,
+      "selection_is_validation_minimum": true,
+      "validation_score_recomputed": true,
+      "refit_replay_max_abs_error_N": 3.552713678800501e-15
+    },
+    {
+      "method": "gmr_kmp",
+      "candidate_count": 160,
+      "selection_is_validation_minimum": true,
+      "validation_score_recomputed": true,
+      "refit_replay_max_abs_error_N": 0.0
+    },
+    {
+      "method": "fsr_dmp_two_module",
+      "candidate_count": 8,
+      "selection_is_validation_minimum": true,
+      "validation_score_recomputed": true,
+      "refit_replay_max_abs_error_N": 0.0
+    },
+    {
+      "method": "fsr_kmp_two_module",
+      "candidate_count": 960,
+      "selection_is_validation_minimum": true,
+      "validation_score_recomputed": true,
+      "refit_replay_max_abs_error_N": 0.0
+    }
+  ],
+  "test_record_metric_rows_recomputed": 24,
+  "prior_files_unchanged": 686,
+  "no_model_refit_or_reselection": true
+}

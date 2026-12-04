@@ -217,7 +217,7 @@ class PointSmoother:
         self._miss_count = 0
 
 class LinearMeridianDetector:
-    def __init__(self, finger_width_mm=USER_FINGER_WIDTH_MM):
+    def __init__(self, finger_width_mm=USER_FINGER_WIDTH_MM, *, depth_only=False):
         # 1. 初始化 RealSense
         self.pipeline = rs.pipeline()
         self.config = rs.config()
@@ -229,6 +229,9 @@ class LinearMeridianDetector:
         # 深度已对齐到彩色相机空间，必须使用彩色流内参做反投影
         # （D435i 深度/彩色 FOV 不同，用错内参会导致 3D 坐标系统性偏差）
         self.intrinsics = self.profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+        self.camera_to_robot = load_camera_to_robot_matrix()
+        if depth_only:
+            return
         
         # 2. 初始化 YOLO
         # 优先使用 GPU（如可用），否则回落 CPU
@@ -240,7 +243,6 @@ class LinearMeridianDetector:
         self.smoother = PointSmoother()
         device = self.model.device if hasattr(self.model, "device") else "unknown"
         print(f"模式：直线检测 | 当前偏移: {self.user_finger_width_mm}mm | 推理设备: {device}")
-        self.camera_to_robot = load_camera_to_robot_matrix()
         if self.camera_to_robot is not None:
             print(f"已加载标定矩阵: {CAMERA_TO_ROBOT_FILE}")
         else:

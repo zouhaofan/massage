@@ -29,8 +29,7 @@ class RouFaPlannerTests(unittest.TestCase):
                 "FT_ROU_FA_SEGMENTS_PER_CIRCLE": "20",
                 "FT_ROU_FA_CIRCLES_PER_POINT": "2",
                 "FT_ROU_FA_FORCE_N": "8",
-                "FT_ROU_FA_TANGENTIAL_WARN_N": "7",
-                "FT_ROU_FA_TANGENTIAL_RELEASE_N": "11",
+                "FT_ROU_FA_BACK_POINT_GAP_LIMIT_MM": "80",
             },
             clear=False,
         ):
@@ -41,8 +40,7 @@ class RouFaPlannerTests(unittest.TestCase):
         self.assertEqual(config.segments_per_circle, 20)
         self.assertEqual(config.circles_per_point, 2)
         self.assertEqual(config.force_target_n, 8.0)
-        self.assertEqual(config.tangent_warn_n, 7.0)
-        self.assertEqual(config.tangent_release_n, 11.0)
+        self.assertEqual(config.back_point_gap_limit_mm, 80.0)
 
     def test_invalid_environment_config_is_rejected_before_motion(self):
         with mock.patch.dict(
@@ -52,10 +50,6 @@ class RouFaPlannerTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 config_from_environment()
-
-    def test_release_threshold_cannot_be_lower_than_warning(self):
-        with self.assertRaises(ValueError):
-            RouFaConfig(tangent_warn_n=9.0, tangent_release_n=8.0).validate()
 
 
 if __name__ == "__main__":

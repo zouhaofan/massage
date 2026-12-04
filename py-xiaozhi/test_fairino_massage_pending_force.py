@@ -26,6 +26,24 @@ class _NoopThread:
 
 
 class PendingForceRuntimeTests(unittest.TestCase):
+    def test_trial_interface_uses_separate_state_control_results_and_logs(self):
+        normal_path = self.root / "current_session.json"
+        trial_path = self.root / "trial" / "current_session.json"
+        with mock.patch.multiple(runtime_module, STATE_PATH=normal_path, TRIAL_STATE_PATH=trial_path):
+            with mock.patch.dict("os.environ", {"MASSAGE_TRIAL_MODE": "0"}):
+                normal = FairinoMassageRuntime()
+                normal._update_state(force_target_n=20.0)
+            with mock.patch.dict("os.environ", {"MASSAGE_TRIAL_MODE": "1"}):
+                trial = FairinoMassageRuntime()
+                self.assertIsNone(trial._state["force_target_n"])
+                trial._update_state(force_target_n=10.0, actions=["dummy_limit_pilot"])
+
+        self.assertEqual(json.loads(normal_path.read_text())["force_target_n"], 20.0)
+        self.assertEqual(trial.control_path, trial_path.with_name("current_control.json"))
+        self.assertEqual(trial._execution_artifact_paths("trial"), (
+            trial_path.parent / "results" / "trial.json", trial_path.parent / "logs" / "trial.log"
+        ))
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)

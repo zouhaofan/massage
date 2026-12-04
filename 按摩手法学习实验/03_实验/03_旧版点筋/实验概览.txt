@@ -1,0 +1,14 @@
+旧版点筋
+
+实验对象是单一手法的轴向力曲线。15条完整记录采用9训练、3验证、3测试的固定划分。
+统一用201点表示整段曲线，按原定模板做离线对齐。原实验比较四种方法。
+GMR–BPNN–DMP  2.018 N
+GMR–KMP       2.007 N
+FSR–DMP       1.845 N
+FSR–KMP       1.562 N
+这些数字是三条测试记录的整段轴向 RMSE 平均值。
+
+数据在 massage_reproduction_bundle/dataset15。
+模型、协议和主结果在 massage_reproduction_bundle/reference。
+复算入口是 massage_reproduction_bundle/verify_portable.py。
+归档 README 和历史核验记录对应原来的点筋实验。新版多手法的结果在 03_实验/02_离线学习，脚本在 04_代码/离线学习。

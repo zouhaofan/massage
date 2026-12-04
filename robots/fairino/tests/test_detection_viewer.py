@@ -9,8 +9,11 @@ import numpy as np
 import pyrealsense2 as rs
 
 import detection_viewer
+import ft_agent_api
 from back_label_check import BackLabelDetector, CumulativeErrorAverage, match_label_strips, measure_label_error_cm
 from back_label_panel import BackLabelPanel, PANEL_WIDTH, POINT_BGR
+from depth_exposure import DepthExposure, meter_back
+from thigh_outerline_confirm import PoseSelection, RealSenseReader, keypoint_indices
 
 
 class DetectionViewerTargetTests(unittest.TestCase):
@@ -71,6 +74,8 @@ class BackSamplePreviewTests(unittest.TestCase):
         demo.massage_pixels = []
         demo.frame_idx = 0
         demo.detector = mock.Mock(align=None)
+        sensor = demo.detector.profile.get_device.return_value.first_depth_sensor.return_value
+        sensor.is_roi_sensor.return_value = False
         frames = demo.detector.pipeline.wait_for_frames.return_value
         frames.get_color_frame.return_value.get_data.return_value = image
         depth_frame = frames.get_depth_frame.return_value
@@ -98,6 +103,7 @@ class BackSamplePreviewTests(unittest.TestCase):
             mock.patch.object(detection_viewer, "_init_back_vision_only"),
             mock.patch.object(detection_viewer, "_open_window"),
             mock.patch.object(detection_viewer, "_show_frame", return_value=True) as show_frame,
+            mock.patch.object(detection_viewer.ft, "_depth_patch_stats_from_realsense", return_value=None),
         ):
             detection_viewer.run_back_viewer(demo, max_frames=len(depths))
 
@@ -111,6 +117,107 @@ class BackSamplePreviewTests(unittest.TestCase):
         banners = [call.args[1][0] for call in demo._draw_command_banner.call_args_list]
         self.assertIn("status=DEPTH | stable=0", banners[1])
         self.assertIn("status=READY | stable=1", banners[6])
+
+    def test_nearby_depth_requires_enough_samples_on_one_depth_surface(self):
+        analysis = {
+            "back_sample_pixels": [(100, 100), (200, 100), (300, 100), (400, 100)],
+            "back_sample_depths": [0.9, None, None, None],
+        }
+        patches = [
+            {"valid_count": 8, "min_m": 0.900, "max_m": 0.915},
+            {"valid_count": 7, "min_m": 0.900, "max_m": 0.915},
+            {"valid_count": 10, "min_m": 0.900, "max_m": 1.000},
+        ]
+        depth_frame = mock.Mock()
+        with mock.patch.object(
+            detection_viewer.ft, "_depth_patch_stats_from_realsense", side_effect=patches,
+        ):
+            self.assertEqual(detection_viewer._back_sample_colors(analysis, depth_frame), [
+                detection_viewer.BACK_SAMPLE_MEASURED,
+                detection_viewer.BACK_SAMPLE_NEARBY,
+                detection_viewer.BACK_SAMPLE_MISSING,
+                detection_viewer.BACK_SAMPLE_MISSING,
+            ])
+
+    def test_metering_follows_back_and_restores_previous_region_on_loss(self):
+        intrinsics = rs.intrinsics()
+        intrinsics.width, intrinsics.height = 640, 480
+        intrinsics.fx = intrinsics.fy = 500
+        intrinsics.ppx, intrinsics.ppy = 320, 240
+        intrinsics.model = rs.distortion.none
+        transform = rs.extrinsics()
+        transform.rotation = [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        profile = mock.Mock()
+        profile.get_intrinsics.return_value = intrinsics
+        profile.get_extrinsics_to.return_value = transform
+        sensor = mock.Mock()
+        exposure = DepthExposure(sensor, profile, profile)
+        analysis = {"back_sample_pixels": [(100, 150), (500, 150)], "back_sample_depths": [0.9, 0.9]}
+
+        self.assertTrue(meter_back(exposure, "stable", analysis, 0.0))
+        region = sensor.set_region_of_interest.call_args.args[0]
+        self.assertAlmostEqual(region.min_x, 88, delta=1)
+        self.assertAlmostEqual(region.max_x, 512, delta=1)
+        self.assertAlmostEqual(region.min_y, 130, delta=1)
+        self.assertAlmostEqual(region.max_y, 170, delta=1)
+        self.assertFalse(meter_back(exposure, "stable", analysis, 0.6))
+        meter_back(exposure, "hold", {}, 1.2)
+        sensor.set_region_of_interest.assert_called_once()
+        meter_back(exposure, "search", {}, 1.8)
+        self.assertIs(sensor.set_region_of_interest.call_args.args[0], exposure.original)
+
+
+class TrajectoryExposureTests(unittest.TestCase):
+    def test_back_detection_starts_depth_window_after_exposure_has_settled(self):
+        demo = object.__new__(ft_agent_api.AgentFTMassageDemo)
+        demo.detector = mock.Mock()
+        demo.frame_idx = 0
+        frames = demo.detector.align.process.return_value
+        window = ft_agent_api.BACK_DEPTH_WINDOW
+        image = np.zeros((32, 32, 3), dtype=np.uint8)
+        depth = np.ones((32, 32), dtype=np.uint16)
+        frames.get_color_frame.return_value.get_data.return_value = image
+        frames.get_depth_frame.return_value.get_data.return_value = depth
+        frames.get_depth_frame.return_value.get_timestamp.side_effect = range(2, 2 + window)
+        demo.detector.pipeline.wait_for_frames.return_value.get_depth_frame.return_value.get_data.return_value = depth
+        analysis = {
+            "visual_status": "stable",
+            "visual_motion_ready": True,
+            "back_sample_pixels": [(8, 8), (24, 8)],
+            "back_sample_depths": [0.9, 0.9],
+        }
+        demo._analyze_visual_frame = mock.Mock(return_value=analysis)
+        demo._attach_back_depth_samples = mock.Mock(return_value=analysis)
+        demo._set_preview_tracking_state = mock.Mock()
+        demo._check_back_capture = mock.Mock(return_value=True)
+        exposure = mock.Mock()
+        exposure.settling.side_effect = [True] + [False] * window
+        with mock.patch.object(DepthExposure, "from_profile", return_value=exposure):
+            self.assertTrue(demo.capture_back_trajectory(stable_frames=1))
+
+        self.assertEqual(demo.frame_idx, window + 1)
+        self.assertEqual(demo._set_preview_tracking_state.call_args_list[0].kwargs["tracking_label"], "EXPOSURE")
+        self.assertEqual(len(demo._check_back_capture.call_args.args[2]), window)
+        exposure.restore.assert_called_once_with()
+
+    def test_thigh_metering_uses_each_selected_side_and_its_offset_line(self):
+        reader = RealSenseReader(640, 480, 30, adaptive_exposure=True)
+        for side in ("left", "right"):
+            with self.subTest(side=side):
+                exposure = reader.depth_exposure = mock.Mock()
+                exposure.settling.return_value = True
+                keypoints = np.zeros((17, 2))
+                hip, knee, _, _ = keypoint_indices(side)
+                keypoints[[hip, knee]] = ((250, 130), (250, 350))
+                selection = PoseSelection(True, "ok", keypoints=keypoints, side=side, mean_depth_m=0.9)
+
+                self.assertTrue(reader.meter_thigh(selection))
+                np.testing.assert_array_equal(exposure.update.call_args.args[0], keypoints[[hip, knee]])
+                line = [(280, 150), (280, 250), (280, 350)]
+                reader.meter_thigh(selection, line, [0.9, None, 0.91])
+                self.assertEqual(exposure.update.call_args.args[0], line)
+                reader.meter_thigh(PoseSelection(False, "missing"))
+                exposure.target_lost.assert_called_once()
 
 
 class BackLabelCheckTests(unittest.TestCase):

@@ -21,6 +21,7 @@ DETECTION_VIEWER="${FAIRINO_DIR}/detection_viewer.py"
 FT_AGENT_STATE_DIR="${FAIRINO_DIR}/ft_agent_state"
 FT_AGENT_STATE_FILE="${FT_AGENT_STATE_DIR}/current_session.json"
 FT_AGENT_CONTROL_FILE="${FT_AGENT_STATE_DIR}/current_control.json"
+FT_AGENT_EXECUTION_LOCK="${FT_AGENT_STATE_DIR}/massage_execution.lock"
 
 export ROBOT_IP="${ROBOT_IP:-192.168.58.2}"
 export ROS_LOCALHOST_ONLY="${LASTTIME_ROS_LOCALHOST_ONLY:-1}"
@@ -33,6 +34,7 @@ export MOVEIT_IK_LINK_NAME="${MOVEIT_IK_LINK_NAME:-wrist3_link}"
 export MOVEIT_IK_SERVICE="${MOVEIT_IK_SERVICE:-compute_ik}"
 export MASSAGE_HOME_POSE_FILE="${MASSAGE_HOME_POSE_FILE:-${HOME_POSE_FILE}}"
 export MASSAGE_HOME_MOVE_VEL="${MASSAGE_HOME_MOVE_VEL:-20}"
+export MASSAGE_HOME_TRANSIT_VEL="${MASSAGE_HOME_TRANSIT_VEL:-${MASSAGE_HOME_MOVE_VEL}}"
 export MASSAGE_HOME_SAFE_Z_MM="${MASSAGE_HOME_SAFE_Z_MM:-300}"
 export MASSAGE_HOME_JOINT_TRANSITION="${MASSAGE_HOME_JOINT_TRANSITION:-1}"
 export MASSAGE_HOME_ON_START="${MASSAGE_HOME_ON_START:-1}"
@@ -54,7 +56,8 @@ Usage:
   ./massage stop       Stop FAIRINO ROS2, MoveIt, and residual ft.py runner
   ./massage clean      Kill residual ROS2/FAIRINO/MoveIt/ft.py processes
   ./massage gui        Start py-xiaozhi GUI
-  ./massage trial-gui  Start GUI with single-action force trial recording
+  ./massage trial-gui  Start the independent force trial GUI
+  ./massage bench      Capture or assess independent force-limit bench trials
   ./massage voice-test Start XiaoZhi voice recognition UI without robot startup or massage tools
   ./massage voice-test time  Show time from recording stop to STT result
   ./health/health setup            Install wristband receiver dependencies (first run)
@@ -422,6 +425,9 @@ state_topic = os.environ.get("FAIRINO_STATE_TOPIC", "nonrt_state_data")
 pose_file = Path(os.environ.get("MASSAGE_HOME_POSE_FILE", "robots/fairino/massage_home_pose.json"))
 mode = os.environ.get("MASSAGE_HOME_MODE", "move")
 vel = int(float(os.environ.get("MASSAGE_HOME_MOVE_VEL", "20")))
+transit_vel = int(float(os.environ.get("MASSAGE_HOME_TRANSIT_VEL", str(vel))))
+if not 1 <= transit_vel <= 100:
+    raise ValueError("MASSAGE_HOME_TRANSIT_VEL 必须在 1 到 100 之间")
 safe_z = float(os.environ.get("MASSAGE_HOME_SAFE_Z_MM", "300"))
 tool = int(float(os.environ.get("ROS2_TOOL", "0")))
 user = int(float(os.environ.get("ROS2_USER", "0")))
@@ -587,10 +593,10 @@ def _recover_motion_error(label):
     _call(f"SetSpeed({vel})", check=False)
 
 
-def _move_pose(pose, label):
+def _move_pose(pose, label, speed=vel):
     print(f"{label}: target={_pose_text(pose)}")
     _call("CARTPoint(1," + ",".join(_fmt(v) for v in pose) + ")")
-    _call(f"MoveL(CART1,{vel},{tool},{user})")
+    _call(f"MoveL(CART1,{speed},{tool},{user})")
     if not _wait_motion(pose):
         raise RuntimeError(f"{label}: 等待到位失败")
 
@@ -598,7 +604,7 @@ def _move_pose(pose, label):
 def _move_joints(joints, target_pose, label):
     print(f"{label}: joints={_pose_text(joints)} target={_pose_text(target_pose)}")
     _call("JNTPoint(1," + ",".join(_fmt(v) for v in joints) + ")")
-    _call(f"MoveJ(JNT1,{vel},{tool},{user})")
+    _call(f"MoveJ(JNT1,{transit_vel},{tool},{user})")
     if not _wait_motion(target_pose):
         raise RuntimeError(f"{label}: 等待到位失败")
 
@@ -679,7 +685,7 @@ try:
             _move_joints(high_home_joints, high_home, "回位-安全高度构型切换")
         else:
             try:
-                _move_pose(high_home, "回位-安全高度平移")
+                _move_pose(high_home, "回位-安全高度平移", transit_vel)
             except RuntimeError:
                 if high_home_joints is None:
                     raise
@@ -704,15 +710,22 @@ record_home_pose() {
   home_pose_tool record
 }
 
-move_to_recorded_home() {
+move_to_recorded_home() (
   local context="${1:-回位}"
   if [[ ! -f "${MASSAGE_HOME_POSE_FILE}" ]]; then
     echo "${context}: 未记录回位姿态，跳过 (${MASSAGE_HOME_POSE_FILE})"
     return 0
   fi
+  mkdir -p "${FT_AGENT_STATE_DIR}"
+  local motion_lock_fd
+  exec {motion_lock_fd}>>"${FT_AGENT_EXECUTION_LOCK}"
+  if ! flock --exclusive --nonblock "${motion_lock_fd}"; then
+    echo "${context}: 有机械臂执行任务正在运行，跳过回位。" >&2
+    return 75
+  fi
   echo "${context}: 准备回到记录位..."
   home_pose_tool move
-}
+)
 
 stop_runners() {
   echo "停止 ft.py / run_lasttime_ros2.sh..."
@@ -1046,6 +1059,10 @@ if state or reset_status == "idle":
             state["trajectory_path"] = None
             state["point_count"] = 0
             state["actions"] = []
+            if state.get("force_trial_directory"):
+                for key in ("force_trial_directory", "last_result", "execution_id",
+                            "worker_log_path", "worker_result_path", "stop_home_result"):
+                    state[key] = None
         state["current_action"] = None
         state["stage"] = None
         state["current_point_index"] = 0
@@ -1064,6 +1081,12 @@ PY
 }
 
 cleanup_xiaozhi_gui_startup() {
+  mkdir -p "${FT_AGENT_STATE_DIR}"
+  if ! flock --exclusive --nonblock "${FT_AGENT_EXECUTION_LOCK}" true; then
+    echo "机械臂执行任务仍在运行，请先结束当前任务。" >&2
+    return 1
+  fi
+
   if [[ "${XIAOZHI_GUI_CLEAN_ON_START:-1}" != "1" && "${XIAOZHI_GUI_CLEAN_ON_START:-1}" != "true" && "${XIAOZHI_GUI_CLEAN_ON_START:-1}" != "yes" && "${XIAOZHI_GUI_CLEAN_ON_START:-1}" != "on" ]]; then
     echo "小智 GUI 启动清理已关闭。"
     return 0
@@ -1203,6 +1226,7 @@ run_xiaozhi_gui() {
   # Gesture recognition shares the camera and previously paused a rubbing
   # session on an incidental Closed_Fist.  Voice/UI safety controls remain.
   export FAIRINO_GESTURE_ENABLE="${FAIRINO_GESTURE_ENABLE:-0}"
+  export FT_AGENT_STATE_FILE FT_AGENT_CONTROL_FILE
   exec "${XIAOZHI_PYTHON}" main.py --mode gui "$@"
 }
 
@@ -1278,7 +1302,7 @@ EOF
 
   echo "揉法终端测试：不启动小智或手势监控。"
   echo "轨迹: ${trajectory_path}"
-  echo "假人测试配置：力度 ${roufa_force_n}N；椭圆半径 ${roufa_radius_long_mm}×${roufa_radius_short_mm}mm；每点 ${roufa_circles_per_point} 圈；连续绕圈 ${FT_ROU_FA_CIRCLE_DURATION_S:-2.5}s/圈；预检采样 ${roufa_segments_per_circle} 点/圈"
+  echo "假人测试配置：力度 ${roufa_force_n}N；椭圆半径 ${roufa_radius_long_mm}×${roufa_radius_short_mm}mm；每点 ${roufa_circles_per_point} 圈；连续绕圈 ${FT_ROU_FA_CIRCLE_DURATION_S:-1.8}s/圈；高位转场 ${FT_ROU_FA_TRANSIT_SPEED_PERCENT:-4}%；预检采样 ${roufa_segments_per_circle} 点/圈"
   echo "急停必须保持可立即触及；如需软件停止，另开终端执行 ./massage roufa-stop"
   cd "${FAIRINO_DIR}"
   FT_ROU_FA_ENABLED=1 \
@@ -1546,11 +1570,28 @@ main() {
       clean_residual_processes
       ;;
     gui)
+      export MASSAGE_TRIAL_MODE=0
       run_xiaozhi_gui "$@"
       ;;
     trial-gui)
+      if pgrep -f "${XIAOZHI_GUI_PATTERN}" >/dev/null 2>&1; then
+        echo "请先退出当前小智 GUI，再启动独立试验界面。" >&2
+        exit 1
+      fi
       export MASSAGE_TRIAL_MODE=1
+      export MASSAGE_HOME_ON_GUI_START="${MASSAGE_HOME_ON_TRIAL_GUI_START:-0}"
+      FT_AGENT_STATE_FILE="${FT_AGENT_STATE_DIR}/trial/current_session.json"
+      FT_AGENT_CONTROL_FILE="${FT_AGENT_STATE_DIR}/trial/current_control.json"
       run_xiaozhi_gui "$@"
+      ;;
+    bench)
+      if [[ "${1:-}" == "capture" && "${2:-}" != "--help" && "${2:-}" != "-h" ]]; then
+        setup_ros_env
+        mkdir -p "${FT_AGENT_STATE_DIR}"
+        exec flock --exclusive --nonblock --conflict-exit-code 75 --no-fork \
+          "${FT_AGENT_EXECUTION_LOCK}" python3 "${ROOT_DIR}/zxq/独立限力台架.py" "$@"
+      fi
+      exec python3 "${ROOT_DIR}/zxq/独立限力台架.py" "$@"
       ;;
     voice-test)
       run_voice_test "$@"

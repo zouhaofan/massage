@@ -1,0 +1,19 @@
+{
+  "experiment_type": "fixed-parameter ablation, no new hyperparameter search",
+  "parent_experiment": "D:\\massage\\exports\\point15_unified_retune_v1_2026-09-11",
+  "parameters": {
+    "components": 6,
+    "length_scale": 0.08,
+    "lambda": 0.1,
+    "derivative_weight": 0.25,
+    "ridge": 0.001
+  },
+  "reused_scalar_GMR_components": 6,
+  "description": "Freeze the full FSR-KMP selected parameters. Remove final-output fitting, then joint force-slope modeling. Scalar and joint GMR use the same 12 fit records. Predictions saved before evaluation. Original archives unchanged.",
+  "warning": "The fixed-parameter scalar row differs from the independently tuned GMR+KMP in the main comparison. This is a separate controlled module ablation.",
+  "metrics": [
+    "whole-curve RMSE/N",
+    "central Pearson r [0.25,0.85]",
+    "local-extrema F1"
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "sample_time_s": 0.005,
+  "approach_s": 0.35,
+  "loading_s": 1.1,
+  "unloading_s": 0.9,
+  "clear_s": 0.5,
+  "motions": {
+    "DF": {
+      "base_force_N": 10.0,
+      "lateral_rms_N": 2.0,
+      "nominal_period_s": 0.68,
+      "loaded_s": 4.08,
+      "path_size_m": 0.004
+    },
+    "S": {
+      "base_force_N": 10.0,
+      "lateral_rms_N": 0.0,
+      "nominal_period_s": null,
+      "loaded_s": 4.91,
+      "path_size_m": 0.05
+    },
+    "R": {
+      "base_force_N": 10.0,
+      "lateral_rms_N": 3.0,
+      "nominal_period_s": 1.38,
+      "loaded_s": 9.0,
+      "path_size_m": 0.006
+    }
+  },
+  "phase": {
+    "drift_fraction_at_end": 0.32,
+    "cue_delay_s": 0.02,
+    "assumed_delay_s": 0.02,
+    "period_update_weight": 0.65,
+    "phase_correction_rate_per_s": 2.0,
+    "max_frequency_correction_fraction": 0.3,
+    "period_min_relative": 0.65,
+    "period_max_relative": 1.6
+  },
+  "contact": {
+    "stiffness_N_per_m": 5500,
+    "damping_N_s_per_m": 16,
+    "friction_coefficient": 0.28,
+    "friction_transition_m_per_s": 0.01,
+    "surface_amplitude_m": 0.00055,
+    "surface_wavelength_m": 0.036,
+    "normal_gain_m_per_N_s": 0.007,
+    "normal_velocity_limit_m_per_s": 0.025,
+    "planar_response_s": 0.025,
+    "clearance_m": 0.0025,
+    "max_downward_m": 0.009,
+    "approach_clearance_m": 0.0001
+  }
+}

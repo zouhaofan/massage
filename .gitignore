@@ -98,3 +98,6 @@ py-xiaozhi/src/**/__pycache__/
 /zxq/力控汇总/
 /zxq/现场记录.txt
 /zxq/力控试采数据/
+
+# Local bladder segmentation captures, datasets, model weights and predictions
+/bladder_seg_work/

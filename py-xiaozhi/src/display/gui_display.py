@@ -429,7 +429,10 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
             return
         self._last_massage_state_payload = payload_key
         self.display_model.update_massage_state(payload)
-        self._refresh_force_trial_state(payload)
+        if payload.get("actions") == ["dummy_limit_pilot"]:
+            self._set_force_trial_message(str(payload.get("message") or ""))
+        else:
+            self._refresh_force_trial_state(payload)
         session_key = str(payload.get("session_id") or "")
         self._force_session_id = session_key
         self._force_session_active = bool(session_key and str(payload.get("status") or "").lower() in {"running", "pausing", "stopping"})

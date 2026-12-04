@@ -1,6 +1,7 @@
 #include "fairino_hardware/command_server.hpp"
 #include "fairino_hardware/euler_orientation.hpp"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -158,6 +159,9 @@ struct TrialForceSample {
     int phase;
     int status;
     double normal_limit_n;
+    bool has_pose;
+    DescPose pose;
+    double circle_phase;
 };
 
 struct TrialForceTrace {
@@ -169,7 +173,8 @@ struct TrialForceTrace {
 
 thread_local TrialForceTrace* trial_force_trace = nullptr;
 
-void record_trial_force(const ForceTorque& force,int phase,int status,double normal_limit_n){
+void record_trial_force(const ForceTorque& force,int phase,int status,double normal_limit_n,
+                        const DescPose* pose = nullptr,double circle_phase = 0.0){
     if(trial_force_trace == nullptr){ return; }
     auto& trace = *trial_force_trace;
     if(trace.samples.size() == TrialForceTrace::capacity){
@@ -178,7 +183,8 @@ void record_trial_force(const ForceTorque& force,int phase,int status,double nor
     }
     const double elapsed = std::chrono::duration<double>(
         std::chrono::steady_clock::now()-trace.start).count();
-    trace.samples.push_back({elapsed,force,phase,status,normal_limit_n});
+    trace.samples.push_back({elapsed,force,phase,status,normal_limit_n,
+                             pose != nullptr,pose ? *pose : DescPose{},circle_phase});
 }
 
 bool is_trial_force_command(const std::string& name){
@@ -207,6 +213,11 @@ std::string append_trial_force_trace(const std::string& response,const TrialForc
         out << ';' << row.elapsed_s << ',' << row.phase << ',' << row.status
             << ',' << row.normal_limit_n << ',' << f.fx << ',' << f.fy << ',' << f.fz
             << ',' << f.tx << ',' << f.ty << ',' << f.tz;
+        if(row.has_pose){
+            const auto& p = row.pose;
+            out << ',' << row.circle_phase << ',' << p.tran.x << ',' << p.tran.y
+                << ',' << p.tran.z << ',' << p.rpy.rx << ',' << p.rpy.ry << ',' << p.rpy.rz;
+        }
     }
     return out.str();
 }
@@ -341,6 +352,10 @@ void robot_command_thread::_parseROSCommandData_callback(
         std::string para_list = func_match[2];
         if(func_name == "TrialForceTraceVersion" && para_list.empty()){
             res->cmd_res = "0,1";
+            return;
+        }
+        if(func_name == "DummyForceTraceVersion" && para_list.empty()){
+            res->cmd_res = "0,5";
             return;
         }
         const std::string trace_suffix = ",trial_force";
@@ -1861,7 +1876,8 @@ std::string robot_command_thread::ServoJ(std::string para){
 /**
  * @brief 在控制服务内部按固定频率对笛卡尔目标做五次时间插值。
  * @param [in] para - x,y,z,rx,ry,rz,duration_s,frequency_hz
- *   [,normal_limit_n,tangent_limit_n,torque_limit_nm] for guarded withdrawal
+ *   [,normal_limit_n,tangent_limit_n,torque_limit_nm[,1]] for guarded motion
+ *   The optional 1 selects unloaded transit with a 3 N contact limit.
  *
  * 该接口故意保持为一次阻塞式 ROS service 调用：上层按摩流程仍然是一条目标
  * 完成后再进行力检查，只把原先控制器内部不可见的点到点运动替换为均匀伺服流。
@@ -1869,9 +1885,11 @@ std::string robot_command_thread::ServoJ(std::string para){
 std::string robot_command_thread::ServoCartSmooth(std::string para){
     std::vector<std::string> values;
     _splitString2Vec(para,values);
-    const bool guarded_withdrawal = values.size() == 11;
-    if(values.size() != 8 && !guarded_withdrawal){
-        throw std::logic_error("ServoCartSmooth expects 8 or 11 parameters");
+    const bool unloaded_transit = values.size() == 12 && values[11] == "1";
+    const bool dummy_trace = values.size() == 12 && values[11] == "dummy" && trial_force_trace;
+    const bool guarded = values.size() == 11 || unloaded_transit || dummy_trace;
+    if(values.size() != 8 && !guarded){
+        throw std::logic_error("ServoCartSmooth expects 8, 11 or 12 parameters");
     }
 
     DescPose target{
@@ -1884,14 +1902,16 @@ std::string robot_command_thread::ServoCartSmooth(std::string para){
     };
     const double requested_duration_s = std::stod(values[6]);
     const double frequency_hz = std::stod(values[7]);
-    const double normal_limit_n = guarded_withdrawal ? std::stod(values[8]) : 0.0;
-    const double tangent_limit_n = guarded_withdrawal ? std::stod(values[9]) : 0.0;
-    const double torque_limit_nm = guarded_withdrawal ? std::stod(values[10]) : 0.0;
-    if(guarded_withdrawal &&
-       (!(normal_limit_n > 0.0 && normal_limit_n <= 500.0) ||
-        !(tangent_limit_n > 0.0 && tangent_limit_n <= 500.0) ||
+    const double normal_limit_n = guarded ? std::stod(values[8]) : 0.0;
+    const double tangent_limit_n = guarded ? std::stod(values[9]) : 0.0;
+    const double torque_limit_nm = guarded ? std::stod(values[10]) : 0.0;
+    const bool check_tangent = !(dummy_trace && tangent_limit_n == 0.0);
+    constexpr double force_limit_n = 500.0;
+    if(guarded &&
+       (!(normal_limit_n > 0.0 && normal_limit_n <= force_limit_n) ||
+        (check_tangent && !(tangent_limit_n > 0.0 && tangent_limit_n <= force_limit_n)) ||
         !(torque_limit_nm > 0.0 && torque_limit_nm <= 50.0))){
-        throw std::out_of_range("invalid withdrawal force limits");
+        throw std::out_of_range("invalid guarded servo force limits");
     }
     const double target_values[6] = {
         target.tran.x,target.tran.y,target.tran.z,
@@ -1901,7 +1921,7 @@ std::string robot_command_thread::ServoCartSmooth(std::string para){
            return !std::isfinite(value);
        }) ||
        !std::isfinite(requested_duration_s) || requested_duration_s <= 0.0 ||
-       requested_duration_s > 10.0 ||
+       requested_duration_s > (dummy_trace ? 40.0 : 10.0) ||
        !std::isfinite(frequency_hz) || frequency_hz < 62.5 || frequency_hz > 250.0){
         throw std::out_of_range("invalid servo duration or frequency");
     }
@@ -1921,8 +1941,8 @@ std::string robot_command_thread::ServoCartSmooth(std::string para){
         {target.rpy.rx, target.rpy.ry, target.rpy.rz}
     );
     const double orientation_distance_deg = orientation.maximum_degrees;
-    const double max_distance_mm = guarded_withdrawal ? 70.0 : 50.0;
-    const double max_orientation_deg = guarded_withdrawal ? 5.0 : 30.0;
+    const double max_distance_mm = unloaded_transit ? 150.0 : (guarded ? 70.0 : 50.0);
+    const double max_orientation_deg = unloaded_transit ? 60.0 : (guarded ? 5.0 : 30.0);
     if(linear_distance_mm > max_distance_mm || orientation_distance_deg > max_orientation_deg){
         throw std::out_of_range(
             "ServoCartSmooth target exceeds short-move limits: distance=" +
@@ -1955,7 +1975,8 @@ std::string robot_command_thread::ServoCartSmooth(std::string para){
     auto deadline = std::chrono::steady_clock::now();
     int servo_ret = 0;
     for(int step = 1; step <= step_count + endpoint_hold_steps; ++step){
-        if(guarded_withdrawal){
+        const auto cycle_start = std::chrono::steady_clock::now();
+        if(guarded){
             ForceTorque force{};
             const int force_ret = _ptr_robot->FT_GetForceTorqueRCS(1,&force);
             const double samples[] = {force.fx,force.fy,force.fz,force.tx,force.ty,force.tz};
@@ -1963,14 +1984,14 @@ std::string robot_command_thread::ServoCartSmooth(std::string para){
                    return std::isfinite(v);
                })){
                 servo_ret = -2404;
-            }else if(std::abs(force.fz) > normal_limit_n){
+            }else if(std::abs(force.fz) > normal_limit_n || (dummy_trace && std::abs(force.fz) == normal_limit_n)){
                 servo_ret = -2401;
-            }else if(std::hypot(force.fx,force.fy) > tangent_limit_n){
+            }else if(check_tangent && std::hypot(force.fx,force.fy) > tangent_limit_n){
                 servo_ret = -2402;
             }else if(std::max({std::abs(force.tx),std::abs(force.ty),std::abs(force.tz)}) > torque_limit_nm){
                 servo_ret = -2403;
             }
-            if(force_ret == 0){ record_trial_force(force,0,servo_ret,normal_limit_n); }
+            if(force_ret == 0){ record_trial_force(force,unloaded_transit ? 1 : 0,servo_ret,normal_limit_n); }
             if(servo_ret != 0){ break; }
         }
         const double u = std::min(
@@ -2001,15 +2022,72 @@ std::string robot_command_thread::ServoCartSmooth(std::string para){
             break;
         }
         deadline += period;
-        if(guarded_withdrawal){
-            deadline = std::max(deadline,std::chrono::steady_clock::now());
+        if(guarded){
+            deadline = std::max(deadline,cycle_start + period);
         }
         std::this_thread::sleep_until(deadline);
     }
 
     const int end_ret = _ptr_robot->ServoMoveEnd();
-    if(guarded_withdrawal && (servo_ret != 0 || end_ret != 0)){
-        _ptr_robot->StopMotion();
+    if(guarded && (servo_ret != 0 || end_ret != 0)){
+        const int stop_ret = _ptr_robot->StopMotion();
+        if(dummy_trace && servo_ret == -2401 && end_ret == 0 && stop_ret == 0){
+            // Capture only. No motion is commanded after the protection stop.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            ROBOT_STATE_PKG state{};
+            int last_frame = -1;
+            bool stopped = false;
+            std::chrono::steady_clock::time_point stationary_since{}, last_sample{};
+            std::array<double,9> low{}, high{};
+            while(std::chrono::steady_clock::now() < deadline){
+                const auto sample_time = std::chrono::steady_clock::now();
+                if(_ptr_robot->GetRobotRealTimeState(&state) != 0 || state.frame_head != 0x5A5A ||
+                   static_cast<size_t>(state.data_len) + 7 != sizeof(state) ||
+                   state.ft_sensor_active != 1 || state.EmergencyStop != 0 ||
+                   state.main_code != 0 || state.sub_code != 0){
+                    break;
+                }
+                if(state.frame_cnt != last_frame){
+                    last_frame = state.frame_cnt;
+                    ForceTorque force{};
+                    if(_ptr_robot->FT_GetForceTorqueRCS(1,&force) != 0 || !std::isfinite(force.fz)){
+                        break;
+                    }
+                    // A protection stop aborts the planned endpoint. Check
+                    // physical stillness from fresh TCP and joint positions.
+                    const std::array<double,9> positions{
+                        state.tl_cur_pos[0],state.tl_cur_pos[1],state.tl_cur_pos[2],
+                        state.jt_cur_pos[0],state.jt_cur_pos[1],state.jt_cur_pos[2],
+                        state.jt_cur_pos[3],state.jt_cur_pos[4],state.jt_cur_pos[5],
+                    };
+                    if(!std::all_of(positions.begin(),positions.end(),[](double value){ return std::isfinite(value); })){
+                        break;
+                    }
+                    bool reset = last_sample == std::chrono::steady_clock::time_point{} ||
+                                 sample_time - last_sample > std::chrono::milliseconds(30);
+                    for(std::size_t axis = 0; axis < positions.size() && !reset; ++axis){
+                        low[axis] = std::min(low[axis],positions[axis]);
+                        high[axis] = std::max(high[axis],positions[axis]);
+                        reset = high[axis] - low[axis] > 0.02;
+                    }
+                    if(reset){
+                        low = high = positions;
+                        stationary_since = sample_time;
+                    }
+                    last_sample = sample_time;
+                    stopped = sample_time - stationary_since >= std::chrono::milliseconds(200);
+                    record_trial_force(force,stopped ? 3 : 2,0,normal_limit_n);
+                    if(stopped){ break; }
+                }
+                std::this_thread::sleep_until(sample_time + period);
+            }
+            if(!stopped){
+                RCLCPP_WARN(this->get_logger(),"假人限力：停稳未确认，最后状态 motion_done=%d, queue=%d",
+                            state.motion_done,state.mc_queue_len);
+            }
+        }else if(dummy_trace && servo_ret == -2401){
+            RCLCPP_WARN(this->get_logger(),"假人限力：停止调用未成功，ServoMoveEnd=%d, StopMotion=%d",end_ret,stop_ret);
+        }
     }
     if(servo_ret != 0){
         return std::to_string(servo_ret);
@@ -2084,7 +2162,7 @@ std::string robot_command_thread::ServoCartForceRouFa(std::string para){
        normal_min_correction_mm > normal_max_correction_mm ||
        force_filter_alpha <= 0.0 || force_filter_alpha > 1.0 ||
        normal_limit_n <= target_force_n || normal_limit_n > 500.0 ||
-       tangent_limit_n <= 0.0 || tangent_limit_n > 40.0 ||
+       tangent_limit_n <= 0.0 || tangent_limit_n > 500.0 ||
        torque_limit_nm <= 0.0 || torque_limit_nm > 50.0){
         throw std::out_of_range("invalid continuous rou-fa parameter");
     }
@@ -2139,7 +2217,7 @@ std::string robot_command_thread::ServoCartForceRouFa(std::string para){
     ret = _ptr_robot->FT_GetForceTorqueRCS(1,&last_force);
     if(ret != 0){ return response(-2404,-1); }
     int result_code = safety_code(last_force);
-    record_trial_force(last_force,0,result_code,normal_limit_n);
+    record_trial_force(last_force,0,result_code,normal_limit_n,&center,0.0);
     if(result_code != 0){ return response(result_code,-1); }
     const double minimum_start_press_n = std::min(
         target_force_n * 0.8,std::max(2.0,target_force_n * 0.5));
@@ -2157,14 +2235,18 @@ std::string robot_command_thread::ServoCartForceRouFa(std::string para){
     const double angular_ramp_s = std::min(0.3,circle_s*0.2);
     const double angular_effective_s = rotation_s-angular_ramp_s;
     const int step_count = std::max(4,static_cast<int>(std::ceil(total_s*frequency_hz)));
+    const int pose_sample_interval = std::max(1,static_cast<int>(std::ceil(frequency_hz/25.0)));
     float pos_gain[6] = {1.0f,1.0f,1.0f,1.0f,1.0f,1.0f};
     double filtered_press_n = std::max(0.0,force_axis_sign*last_force.fz);
+    double normal_speed_mm_s = 0.0;
+    const double normal_speed_step = 8.0 * period_s;
     int low_contact_samples = 0;
     const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
         std::chrono::duration<double>(period_s));
     auto deadline = std::chrono::steady_clock::now();
     auto smoothstep = [](double u){ return u*u*u*(10.0+u*(-15.0+6.0*u)); };
     for(int step=1;step<=step_count+3;++step){
+        const auto cycle_start = std::chrono::steady_clock::now();
         const double t = std::min(total_s,static_cast<double>(step)*period_s);
         double radial = 1.0;
         double phase = 0.0;
@@ -2191,29 +2273,36 @@ std::string robot_command_thread::ServoCartForceRouFa(std::string para){
         ret = _ptr_robot->FT_GetForceTorqueRCS(1,&last_force);
         if(ret != 0){ result_code = -2404; break; }
         result_code = safety_code(last_force);
-        const bool steady = t >= entry_s+angular_ramp_s
-            && t <= entry_s+rotation_s-angular_ramp_s;
-        record_trial_force(last_force,steady ? 1 : 0,result_code,normal_limit_n);
-        if(result_code != 0){ break; }
         const double raw_press_n = std::max(0.0,force_axis_sign*last_force.fz);
         low_contact_samples = raw_press_n < minimum_running_press_n
             ? low_contact_samples+1 : 0;
-        if(low_contact_samples >= static_cast<int>(std::ceil(0.3*frequency_hz))){
+        if(result_code == 0 && low_contact_samples >= static_cast<int>(std::ceil(0.3*frequency_hz))){
             result_code = -2405;
-            break;
         }
+        const int phase_id = t < entry_s ? 0 : (t <= entry_s+rotation_s ? 1 : 2);
+        DescPose measured{};
+        const bool sample_pose = trial_force_trace != nullptr
+            && (step % pose_sample_interval == 0 || step == step_count || result_code != 0)
+            && _ptr_robot->GetActualTCPPose(0,&measured) == 0;
+        record_trial_force(last_force,phase_id,result_code,normal_limit_n,
+                           sample_pose ? &measured : nullptr,circle_count*phase);
+        if(result_code != 0){ break; }
         filtered_press_n = force_filter_alpha*raw_press_n
             +(1.0-force_filter_alpha)*filtered_press_n;
         const double force_error_n = target_force_n-filtered_press_n;
         const double error_outside_tolerance_n = std::copysign(
             std::max(0.0,std::abs(force_error_n)-force_tolerance_n),force_error_n);
         if(step <= step_count){
-            const double speed = std::clamp(
+            const double requested_speed = std::clamp(
                 normal_kp_mm_per_n_s*error_outside_tolerance_n,
                 -normal_max_speed_mm_s,normal_max_speed_mm_s);
+            normal_speed_mm_s += std::clamp(
+                requested_speed-normal_speed_mm_s,-normal_speed_step,normal_speed_step);
+            const double next_correction = normal_correction_mm+normal_speed_mm_s*period_s;
             normal_correction_mm = std::clamp(
-                normal_correction_mm+speed*period_s,
+                next_correction,
                 normal_min_correction_mm,normal_max_correction_mm);
+            if(normal_correction_mm != next_correction){ normal_speed_mm_s = 0.0; }
         }
         const double angle = 2.0*M_PI*circle_count*phase;
         const double long_mm = radius_long_mm*radial*std::cos(angle);
@@ -2228,12 +2317,17 @@ std::string robot_command_thread::ServoCartForceRouFa(std::string para){
         result_code = _ptr_robot->ServoCart(
             0,&command,pos_gain,0.0f,0.0f,static_cast<float>(period_s),0.0f,0.0f);
         if(result_code != 0){ break; }
-        deadline = std::max(deadline + period,std::chrono::steady_clock::now());
+        deadline = std::max(deadline + period,cycle_start + period);
         std::this_thread::sleep_until(deadline);
     }
     const int end_ret = _ptr_robot->ServoMoveEnd();
     if(result_code == 0 && end_ret != 0){ result_code = end_ret; }
-    if(result_code != 0){ _ptr_robot->StopMotion(); }
+    if(result_code != 0){
+        const int stop_ret = _ptr_robot->StopMotion();
+        if(end_ret != 0 || stop_ret != 0){
+            result_code = -2408;
+        }
+    }
     return response(result_code,result_code == 0 ? 1 : -1);
 }
 

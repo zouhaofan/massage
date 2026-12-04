@@ -1,0 +1,87 @@
+{
+  "gmr_bpnn_dmp": {
+    "parameters": {
+      "components": 3,
+      "hidden": 4
+    },
+    "validation": {
+      "method": "gmr_bpnn_dmp",
+      "candidate": 1,
+      "parameters_json": "{\"components\": 3, \"hidden\": 4}",
+      "eligible": true,
+      "reason": "",
+      "rmse_N": 1.8872774535002972,
+      "central_r": 0.5398229151092541,
+      "f1": 0.2333333333333333,
+      "rmse_term": 0.2553967109832491,
+      "correlation_term": 0.23008854244537297,
+      "f1_term": 0.7666666666666667,
+      "objective": 0.4173839733650963
+    }
+  },
+  "gmr_kmp": {
+    "parameters": {
+      "components": 6,
+      "length_scale": 0.01,
+      "lambda": 0.01
+    },
+    "validation": {
+      "method": "gmr_kmp",
+      "candidate": 127,
+      "parameters_json": "{\"components\": 6, \"lambda\": 0.01, \"length_scale\": 0.01}",
+      "eligible": true,
+      "reason": "",
+      "rmse_N": 1.6775918691512242,
+      "central_r": 0.6697451611400393,
+      "f1": 0.5666666666666668,
+      "rmse_term": 0.22702091044367814,
+      "correlation_term": 0.16512741942998033,
+      "f1_term": 0.43333333333333324,
+      "objective": 0.27516055440233056
+    }
+  },
+  "fsr_dmp_two_module": {
+    "parameters": {
+      "components": 6,
+      "hidden": 4,
+      "ridge": 0.001
+    },
+    "validation": {
+      "method": "fsr_dmp_two_module",
+      "candidate": 6,
+      "parameters_json": "{\"components\": 6, \"hidden\": 4, \"ridge\": 0.001}",
+      "eligible": true,
+      "reason": "",
+      "rmse_N": 1.548576768229588,
+      "central_r": 0.6138916489246445,
+      "f1": 0.5666666666666668,
+      "rmse_term": 0.20956188109881627,
+      "correlation_term": 0.19305417553767773,
+      "f1_term": 0.43333333333333324,
+      "objective": 0.2786497966566091
+    }
+  },
+  "fsr_kmp_two_module": {
+    "parameters": {
+      "components": 6,
+      "length_scale": 0.08,
+      "lambda": 0.1,
+      "derivative_weight": 0.25,
+      "ridge": 0.001
+    },
+    "validation": {
+      "method": "fsr_kmp_two_module",
+      "candidate": 888,
+      "parameters_json": "{\"components\": 6, \"derivative_weight\": 0.25, \"lambda\": 0.1, \"length_scale\": 0.08, \"ridge\": 0.001}",
+      "eligible": true,
+      "reason": "",
+      "rmse_N": 1.1481884697176439,
+      "central_r": 0.7875305960869324,
+      "f1": 0.9583333333333334,
+      "rmse_term": 0.15537914587540005,
+      "correlation_term": 0.10623470195653378,
+      "f1_term": 0.04166666666666663,
+      "objective": 0.10109350483286683
+    }
+  }
+}

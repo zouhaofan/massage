@@ -1,0 +1,251 @@
+<!doctype html><html lang='zh-CN'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>统一三指标选参 V1</title><style>body{font-family:'Microsoft YaHei',sans-serif;max-width:1140px;margin:30px auto;padding:0 24px;color:#1c2730;line-height:1.75}h1{font-size:28px;color:#17496a}h2{font-size:20px;margin-top:30px}table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}th,td{padding:12px 10px;text-align:left;border-bottom:1px solid #dce3e8;overflow-wrap:anywhere}th{background:#eff4f7}tbody tr:last-child{background:#edf7f4}img{width:100%;max-width:1000px}.meta,.note{padding:12px;background:#f0f5f7}details{margin:22px 0}summary{cursor:pointer}a{color:#106a96}@media(max-width:700px){body{padding:0 12px}table{font-size:12px}th,td{padding:8px 4px}}</style><main><h1>统一三指标选参 V1</h1>
+<p>保持原数据与划分，四种方法按同一验证集评分重新选参；仅保留两个改进模块，不加入额外波形损失。</p>
+<div class='meta'>15条真实记录 · 9/3/3划分 · 2 Hz滤波 · 201点 · D17固定模板</div>
+<h2>本轮测试结果</h2>
+<table class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th>方法</th>
+      <th>RMSE / N ↓</th>
+      <th>中段相关性 r ↑</th>
+      <th>峰谷 F1 ↑</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>GMR+BPNN-DMP</td>
+      <td>2.018</td>
+      <td>0.666</td>
+      <td>0.269</td>
+    </tr>
+    <tr>
+      <td>GMR+KMP</td>
+      <td>2.007</td>
+      <td>0.669</td>
+      <td>0.269</td>
+    </tr>
+    <tr>
+      <td>FSR-DMP（两模块）</td>
+      <td>1.845</td>
+      <td>0.610</td>
+      <td>0.488</td>
+    </tr>
+    <tr>
+      <td>FSR-KMP（两模块）</td>
+      <td>1.562</td>
+      <td>0.763</td>
+      <td>0.627</td>
+    </tr>
+  </tbody>
+</table>
+<p>FSR-KMP 本轮为 RMSE 1.562 N、中段相关性 0.763、峰谷 F1 0.627。相对旧结果，三项变化分别为 +0.059 N、-0.004、+0.000。第一项下降才是改善，后两项上升才是改善；不能用一项的改善代替全部指标的结论。</p>
+<p>本轮FSR-DMP的三项测试指标均优于其旧结果。FSR-KMP仍在本轮四组中领先，但相对它自己的旧版本，RMSE和中段相关性略差，峰谷F1不变。原因不能只凭这一轮确定：新评分改变了取舍，验证集只有3条，且选参后会在12条数据上重新拟合。验证集分数最低不保证测试集每一项都更好。因此保留这次验证集选出的参数，不按测试结果改选。</p>
+<h2>旧结果与新结果</h2>
+<table class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th>方法</th>
+      <th>RMSE（旧 → 新）</th>
+      <th>中段相关性（旧 → 新）</th>
+      <th>峰谷F1（旧 → 新）</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>GMR+BPNN-DMP</td>
+      <td>2.018 → 2.018</td>
+      <td>0.666 → 0.666</td>
+      <td>0.269 → 0.269</td>
+    </tr>
+    <tr>
+      <td>GMR+KMP</td>
+      <td>2.054 → 2.007</td>
+      <td>0.678 → 0.669</td>
+      <td>0.269 → 0.269</td>
+    </tr>
+    <tr>
+      <td>FSR-DMP（两模块）</td>
+      <td>1.888 → 1.845</td>
+      <td>0.593 → 0.610</td>
+      <td>0.405 → 0.488</td>
+    </tr>
+    <tr>
+      <td>FSR-KMP（两模块）</td>
+      <td>1.503 → 1.562</td>
+      <td>0.768 → 0.763</td>
+      <td>0.627 → 0.627</td>
+    </tr>
+  </tbody>
+</table>
+<h2>冻结后的力度曲线</h2><img src='figures/retuned_curves.png' alt='四种冻结模型与全部3条测试曲线'>
+<p>灰线为全部3条对齐后测试记录；彩线为各模型共同输出，未按某一测试记录单独调整。</p>
+<h2>统一选参规则</h2>
+<p>J = [平均RMSE / 7.389592 + (1 − 平均中段r) / 2 + (1 − 平均峰谷F1)] / 3。越小越好。力值尺度只由9条原时间训练曲线确定，三个分项等权。各项先逐条计算，再平均。RMSE项无固定上界，因此这是一项事先固定的取舍规则，不代表唯一正确的综合评分。</p>
+<p>RMSE：整段201点力度误差；中段相关性：25%～85%区间去均值后的Pearson相关性；峰谷F1：1 N显著度、同类极值至少间隔8%、同类一对一匹配容差±5个百分点。沿用旧指标代码，没有改变检测阈值。</p>
+<h2>最终选中参数</h2>
+<table class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th>方法</th>
+      <th>选中参数</th>
+      <th>验证分数 J ↓</th>
+      <th>验证RMSE/N</th>
+      <th>验证中段r</th>
+      <th>验证F1</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>GMR+BPNN-DMP</td>
+      <td>{"components": 3, "hidden": 4}</td>
+      <td>0.417384</td>
+      <td>1.887</td>
+      <td>0.540</td>
+      <td>0.233</td>
+    </tr>
+    <tr>
+      <td>GMR+KMP</td>
+      <td>{"components": 6, "length_scale": 0.01, "lambda": 0.01}</td>
+      <td>0.275161</td>
+      <td>1.678</td>
+      <td>0.670</td>
+      <td>0.567</td>
+    </tr>
+    <tr>
+      <td>FSR-DMP（两模块）</td>
+      <td>{"components": 6, "hidden": 4, "ridge": 0.001}</td>
+      <td>0.278650</td>
+      <td>1.549</td>
+      <td>0.614</td>
+      <td>0.567</td>
+    </tr>
+    <tr>
+      <td>FSR-KMP（两模块）</td>
+      <td>{"components": 6, "length_scale": 0.08, "lambda": 0.1, "derivative_weight": 0.25, "ridge": 0.001}</td>
+      <td>0.101094</td>
+      <td>1.148</td>
+      <td>0.788</td>
+      <td>0.958</td>
+    </tr>
+  </tbody>
+</table>
+<h2>搜索范围与有效性</h2>
+<table class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th>方法</th>
+      <th>候选数</th>
+      <th>合格候选</th>
+      <th>未收敛或无效</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>GMR+BPNN-DMP</td>
+      <td>4</td>
+      <td>3</td>
+      <td>1</td>
+    </tr>
+    <tr>
+      <td>GMR+KMP</td>
+      <td>160</td>
+      <td>160</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <td>FSR-DMP（两模块）</td>
+      <td>8</td>
+      <td>8</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <td>FSR-KMP（两模块）</td>
+      <td>960</td>
+      <td>960</td>
+      <td>0</td>
+    </tr>
+  </tbody>
+</table>
+<p>核长度尺度：0.005、0.01、0.015、0.02、0.04、0.08、0.12、0.20。</p>
+
+<details><summary>查看均值与标准差</summary>
+<table class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th>方法</th>
+      <th>RMSE / N ↓</th>
+      <th>中段相关性 r ↑</th>
+      <th>峰谷 F1 ↑</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>GMR+BPNN-DMP</td>
+      <td>2.018 ± 0.178</td>
+      <td>0.666 ± 0.104</td>
+      <td>0.269 ± 0.058</td>
+    </tr>
+    <tr>
+      <td>GMR+KMP</td>
+      <td>2.007 ± 0.395</td>
+      <td>0.669 ± 0.060</td>
+      <td>0.269 ± 0.058</td>
+    </tr>
+    <tr>
+      <td>FSR-DMP（两模块）</td>
+      <td>1.845 ± 0.565</td>
+      <td>0.610 ± 0.218</td>
+      <td>0.488 ± 0.119</td>
+    </tr>
+    <tr>
+      <td>FSR-KMP（两模块）</td>
+      <td>1.562 ± 0.480</td>
+      <td>0.763 ± 0.113</td>
+      <td>0.627 ± 0.113</td>
+    </tr>
+  </tbody>
+</table>
+<p>均值 ± 样本标准差，n=3条测试记录；不是独立训练重复。</p></details>
+<details><summary>查看未做局部对齐的补充结果</summary>
+<table class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th>方法</th>
+      <th>RMSE / N ↓</th>
+      <th>中段相关性 r ↑</th>
+      <th>峰谷 F1 ↑</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>GMR+BPNN-DMP</td>
+      <td>3.558 ± 0.938</td>
+      <td>0.508 ± 0.086</td>
+      <td>0.150 ± 0.132</td>
+    </tr>
+    <tr>
+      <td>GMR+KMP</td>
+      <td>3.823 ± 1.137</td>
+      <td>0.255 ± 0.208</td>
+      <td>0.150 ± 0.132</td>
+    </tr>
+    <tr>
+      <td>FSR-DMP（两模块）</td>
+      <td>3.574 ± 1.139</td>
+      <td>0.259 ± 0.312</td>
+      <td>0.339 ± 0.230</td>
+    </tr>
+    <tr>
+      <td>FSR-KMP（两模块）</td>
+      <td>3.557 ± 0.998</td>
+      <td>0.266 ± 0.073</td>
+      <td>0.268 ± 0.234</td>
+    </tr>
+  </tbody>
+</table>
+</details>
+<h2>如何理解这轮结果</h2>
+<p>本轮仍为开发性复评：测试3条在历史实验中已多次查看，不是新盲测。主表使用已有的完整测试曲线对齐结果，说明的是离线形状重建效果，不是提前预测未知力度曲线。训练9条用于拟合候选，验证3条用于选参；参数冻结后用训练+验证12条重新拟合，D17模板和时间映射不重建。所有结果是同3条记录的均值，样本标准差仅描述这3条记录的差异，不代表跨划分稳定性。不据此宣称统计显著或人体按摩效果。</p>
+<p>相对旧实验，本轮同时更新了验证评分、扩展了小核尺度，并对FSR完整输出进行组合选参。因此旧/新差异是这轮流程调整的总效果，不能单独归因为某一模块的创新。各算法可调参数不同，搜索数也不同；DMP神经网络仍固定4个隐藏单元和3次确定性初始化，未做架构搜索。</p>
+<p>已校验 686 个旧归档文件：内容未改变。</p>
+<p><a href='EXPERIMENT_RECORD.md'>完整实验记录</a> · <a href='validation_search.csv'>全部候选得分</a> · <a href='test_metrics_per_record.csv'>逐条测试指标</a> · <a href='kernel_length_validation_profile.csv'>核尺度验证结果</a></p></main></html>

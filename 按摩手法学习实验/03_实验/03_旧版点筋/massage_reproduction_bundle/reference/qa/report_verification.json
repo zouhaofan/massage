@@ -1,0 +1,10 @@
+{
+  "created_at": "2026-09-10T18:05:16.150383+00:00",
+  "old_metrics_recomputed_and_match_archive": true,
+  "test_arrays_identical_old_new": true,
+  "test_record_count": 3,
+  "new_method_count": 4,
+  "candidate_count": 1132,
+  "source_curve_rows": 1407,
+  "source_curve_series": 7
+}

@@ -28,9 +28,7 @@ from massage_profile import MassageRecommendationStore
 FAIRINO_DIR = PROJECT_ROOT / "robots" / "fairino"
 STATE_DIR = FAIRINO_DIR / "ft_agent_state"
 STATE_PATH = STATE_DIR / "current_session.json"
-CONTROL_PATH = STATE_DIR / "current_control.json"
-RESULT_DIR = STATE_DIR / "results"
-LOG_DIR = STATE_DIR / "logs"
+TRIAL_STATE_PATH = STATE_DIR / "trial" / "current_session.json"
 EXECUTION_LOCK_PATH = STATE_DIR / "massage_execution.lock"
 DETECT_RUNNER = FAIRINO_DIR / "run_ft_agent_process_env.sh"
 EXECUTE_RUNNER = FAIRINO_DIR / "run_ft_agent_process_ros2.sh"
@@ -107,6 +105,10 @@ BLADDER_MERIDIAN_SPEECH_TEXT = os.environ.get(
 )
 
 _runtime = None
+
+
+def massage_state_path() -> Path:
+    return TRIAL_STATE_PATH if os.environ.get("MASSAGE_TRIAL_MODE") == "1" else STATE_PATH
 
 
 def _now_text() -> str:
@@ -421,7 +423,7 @@ def _infer_massage_target_from_trajectory(path: str) -> str:
 
 
 def _stage_for_actions(actions: List[str]) -> str:
-    if any(action in {"dian_jin", "fen_jin"} for action in actions):
+    if any(action in {"dian_jin", "fen_jin", "dummy_limit_pilot"} for action in actions):
         return "point_actions"
     if "shun_jin" in actions:
         return "shun_jin"
@@ -610,9 +612,11 @@ def _empty_state() -> Dict[str, Any]:
 
 
 class FairinoMassageRuntime:
-    def __init__(self, state_path: Path = STATE_PATH):
-        self.state_path = Path(state_path)
-        self.control_path = CONTROL_PATH
+    def __init__(self, state_path: Optional[Path] = None):
+        self.state_path = Path(state_path) if state_path is not None else massage_state_path()
+        self.control_path = self.state_path.with_name("current_control.json")
+        self.result_dir = self.state_path.parent / "results"
+        self.log_dir = self.state_path.parent / "logs"
         self._lock = threading.RLock()
         self._worker_thread: Optional[threading.Thread] = None
         self._worker_process: Optional[subprocess.Popen] = None
@@ -813,19 +817,19 @@ class FairinoMassageRuntime:
             self._save_state_unlocked()
 
     def _result_path(self, session_id: str, operation: str) -> Path:
-        RESULT_DIR.mkdir(parents=True, exist_ok=True)
-        return RESULT_DIR / f"{session_id}-{operation}.json"
+        self.result_dir.mkdir(parents=True, exist_ok=True)
+        return self.result_dir / f"{session_id}-{operation}.json"
 
     def _log_path(self, session_id: str, operation: str) -> Path:
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        return LOG_DIR / f"{session_id}-{operation}.log"
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        return self.log_dir / f"{session_id}-{operation}.log"
 
     def _execution_artifact_paths(self, execution_id: str):
-        RESULT_DIR.mkdir(parents=True, exist_ok=True)
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        self.result_dir.mkdir(parents=True, exist_ok=True)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
         return (
-            RESULT_DIR / f"{execution_id}.json",
-            LOG_DIR / f"{execution_id}.log",
+            self.result_dir / f"{execution_id}.json",
+            self.log_dir / f"{execution_id}.log",
         )
 
     def _read_result_file(self, path: Path) -> Dict[str, Any]:
@@ -1223,6 +1227,14 @@ class FairinoMassageRuntime:
     async def start_force_trial(
         self, action: str, participant: str, trial_number: int, target_text: str, pilot: bool = True
     ) -> Dict[str, Any]:
+        if action == "dummy_limit_pilot":
+            if target_text not in {"10", "20", "30", "40", "50"} or (not pilot and not 1 <= trial_number <= 10):
+                return {"success": False, "message": "请选择 10–50 N 的档位和 1–10 的起始试次"}
+            return self._start_worker(
+                actions=action, target="back", trajectory_path="", resume=False,
+                force_trial={"action": action, "requested_target_n": int(target_text),
+                             "trial_number": 1 if pilot else trial_number, "pilot": pilot},
+            )
         participant = participant.strip()
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,23}", participant):
             return {"success": False, "message": "请填写编号，例如 P01，使用字母、数字、下划线或短横线"}
@@ -1574,10 +1586,11 @@ class FairinoMassageRuntime:
 
             state = self._state
             trial_mode = os.environ.get("MASSAGE_TRIAL_MODE") == "1"
+            dummy_limit_pilot = force_trial is not None and force_trial.get("action") == "dummy_limit_pilot"
             if trial_mode and force_trial is None:
                 return {"success": False, "message": "请用「记录并开始」选择手法和试次"}
             if force_trial is not None and not trial_mode:
-                return {"success": False, "message": "请从真人试验入口启动 GUI"}
+                return {"success": False, "message": "请通过 ./massage trial-gui 启动独立试验界面"}
             if resume and state.get("force_trial_directory"):
                 return {"success": False, "message": "暂停试次已保留，请结束后另开试次"}
             if force_trial is not None and (
@@ -1623,7 +1636,7 @@ class FairinoMassageRuntime:
                 session_id = state.get("session_id") or _new_session_id()
             else:
                 try:
-                    normalized_actions = _normalize_massage_actions(actions or "all")
+                    normalized_actions = ["dummy_limit_pilot"] if dummy_limit_pilot else _normalize_massage_actions(actions or "all")
                 except Exception as exc:
                     return {
                         "success": False,
@@ -1676,7 +1689,10 @@ class FairinoMassageRuntime:
             force_trial_directory = None
             if force_trial is not None:
                 selected_force_target_n = force_trial["requested_target_n"]
-                data_dir = TRIAL_PILOT_DIR if force_trial["pilot"] else TRIAL_DATA_DIR
+                data_dir = (
+                    PROJECT_ROOT / "zxq" / "力控汇总" / "台架证据" if dummy_limit_pilot
+                    else TRIAL_PILOT_DIR if force_trial["pilot"] else TRIAL_DATA_DIR
+                )
                 force_trial_directory = data_dir / execution_id
                 try:
                     force_trial_directory.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -1758,7 +1774,10 @@ class FairinoMassageRuntime:
                 else:
                     result_message = "按摩任务已启动"
 
-            if force_trial is not None:
+            if dummy_limit_pilot:
+                kind = "试跑" if force_trial["pilot"] else "正式测试"
+                state_message = result_message = f"{selected_force_target_n:g} N 假人限力{kind}已启动，正在从锁定轨迹选点"
+            elif force_trial is not None:
                 trial_kind = "试采" if force_trial["pilot"] else "正式试验"
                 state_message = f"正在执行{trial_kind}，目标力度 {selected_force_target_n:g} N"
                 result_message = f"{trial_kind}已启动，目标力度 {selected_force_target_n:g} N"
@@ -1826,7 +1845,8 @@ class FairinoMassageRuntime:
                 name="fairino-massage-worker",
             )
             self._worker_thread.start()
-            self._ensure_gesture_control_unlocked(session_id)
+            if not dummy_limit_pilot:
+                self._ensure_gesture_control_unlocked(session_id)
             return {
                 "success": True,
                 "message": result_message,
@@ -1858,10 +1878,13 @@ class FairinoMassageRuntime:
             if result_path.exists():
                 result_path.unlink()
 
+            command = "execute"
+            if force_trial_directory is not None:
+                command = "dummy-limit" if actions == ["dummy_limit_pilot"] else "execute-trial"
             cmd = [
                 "bash",
                 str(EXECUTE_RUNNER),
-                "execute",
+                command,
                 "--session-id",
                 session_id,
                 "--execution-id",
@@ -1992,9 +2015,10 @@ class FairinoMassageRuntime:
                 result_for_state = _jsonable(result)
                 completion_text = (
                     _partial_completion_message(report)
-                    if report_status == "partial" else "按摩动作执行完成"
+                    if report_status == "partial" else report.get("message") or "按摩动作执行完成"
                 )
-                if result.get("ok") and _env_enabled("FAIRINO_MASSAGE_RETURN_HOME_ON_COMPLETE", True):
+                if (result.get("ok") and actions != ["dummy_limit_pilot"]
+                        and _env_enabled("FAIRINO_MASSAGE_RETURN_HOME_ON_COMPLETE", True)):
                     self._update_state(
                         status="stopping",
                         stage="completed",
@@ -2125,6 +2149,7 @@ class FairinoMassageRuntime:
                     "state": self._state_copy_unlocked(),
                 }
             worker_alive = self._is_worker_alive_unlocked()
+            dummy_limit_pilot = self._state.get("actions") == ["dummy_limit_pilot"]
             if not worker_alive and self._state.get("status") == "stopped":
                 state = self._state_copy_unlocked()
                 home_result = state.get("stop_home_result")
@@ -2137,7 +2162,9 @@ class FairinoMassageRuntime:
                 }
             self._state.update(
                 status="stopping" if worker_alive else "stopped",
-                message="已请求停止，先回当前点悬空位，再回起始位置" if worker_alive else "按摩已停止，准备回到起始位置",
+                message=("已请求停止假人限力测试" if dummy_limit_pilot else
+                         "已请求停止，先回当前点悬空位，再回起始位置" if worker_alive else
+                         "按摩已停止，准备回到起始位置"),
             )
             control_extra = {"source": control_source} if control_source else {}
             self._write_control_unlocked("stop", **control_extra)
@@ -2152,10 +2179,10 @@ class FairinoMassageRuntime:
         stopped_cleanly = True
         if worker_alive:
             wait_s = float(os.environ.get("FAIRINO_MASSAGE_STOP_WAIT_S", "20"))
-            stopped_cleanly = await asyncio.to_thread(self._wait_worker_stopped, wait_s)
+            stopped_cleanly = await asyncio.to_thread(self._wait_worker_stopped, max(wait_s, 45) if dummy_limit_pilot else wait_s)
 
         home_result = None
-        if stopped_cleanly and _env_enabled("FAIRINO_MASSAGE_RETURN_HOME_ON_STOP", True):
+        if stopped_cleanly and not dummy_limit_pilot and _env_enabled("FAIRINO_MASSAGE_RETURN_HOME_ON_STOP", True):
             self._update_state(status="stopping", message="按摩已停止，正在回到起始位置")
             try:
                 home_result = await asyncio.to_thread(self._return_robot_home)
@@ -2168,11 +2195,13 @@ class FairinoMassageRuntime:
                 }
 
         home_ok = home_result is None or bool(home_result.get("ok"))
-        if home_ok:
+        if dummy_limit_pilot:
+            message = "假人限力测试已停止，请现场确认位姿和卸力状态" if stopped_cleanly else "限力测试进程未退出，请现场确认停稳"
+        elif home_ok:
             message = "按摩已停止，机械臂已回到起始位置"
         else:
             message = home_result.get("message") or "按摩已停止，但机械臂回起始位置失败"
-        if not stopped_cleanly:
+        if not stopped_cleanly and not dummy_limit_pilot:
             message = "按摩执行进程未及时退出，未确认已回当前点悬空位，已跳过回起始位置"
 
         state = self._update_state(

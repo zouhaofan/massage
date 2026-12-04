@@ -50,11 +50,18 @@ SERVICE_REGEX='/?fairino_remote_command_service'
 SERVER_PID=""
 SERVER_STARTED=0
 
+ros2_without_execution_lock() (
+  if [[ -n "${motion_lock_fd:-}" ]]; then
+    exec {motion_lock_fd}>&-
+  fi
+  exec ros2 "$@"
+)
+
 service_ready() {
   if command -v rg >/dev/null 2>&1; then
-    ros2 service list 2>/dev/null | rg -qx "${SERVICE_REGEX}"
+    ros2_without_execution_lock service list 2>/dev/null | rg -qx "${SERVICE_REGEX}"
   else
-    ros2 service list 2>/dev/null | grep -Eq "^${SERVICE_REGEX}$"
+    ros2_without_execution_lock service list 2>/dev/null | grep -Eq "^${SERVICE_REGEX}$"
   fi
 }
 
@@ -88,8 +95,8 @@ server_process_uses_installed_binary() {
 }
 
 reset_ros2_discovery() {
-  ros2 daemon stop >/dev/null 2>&1 || true
-  ros2 daemon start >/dev/null 2>&1 || true
+  ros2_without_execution_lock daemon stop >/dev/null 2>&1 || true
+  ros2_without_execution_lock daemon start >/dev/null 2>&1 || true
 }
 
 stop_existing_servers() {
@@ -101,7 +108,7 @@ stop_existing_servers() {
 start_server() {
   echo "启动 FAIRINO ROS2 控制服务..."
   : > "${ROS2_LOG}"
-  ros2 run fairino_hardware ros2_cmd_server --ros-args -p controller_ip:="${ROBOT_IP}" \
+  ros2_without_execution_lock run fairino_hardware ros2_cmd_server --ros-args -p controller_ip:="${ROBOT_IP}" \
     >"${ROS2_LOG}" 2>&1 &
   SERVER_PID=$!
   SERVER_STARTED=1
@@ -225,6 +232,16 @@ cleanup() {
 
 trap cleanup EXIT INT TERM
 
+if [[ "${LASTTIME_ROS2_PROBE_ONLY}" != "1" ]]; then
+  FT_AGENT_EXECUTION_LOCK_FILE="${FT_AGENT_EXECUTION_LOCK_FILE:-${SCRIPT_DIR}/ft_agent_state/massage_execution.lock}"
+  mkdir -p "$(dirname "${FT_AGENT_EXECUTION_LOCK_FILE}")"
+  exec {motion_lock_fd}>>"${FT_AGENT_EXECUTION_LOCK_FILE}"
+  if ! flock --exclusive --nonblock "${motion_lock_fd}"; then
+    echo "已有机械臂执行任务，无法启动新的按摩或试验。" >&2
+    exit 75
+  fi
+fi
+
 cd "${SCRIPT_DIR}"
 
 set +u
@@ -311,8 +328,4 @@ if [[ ! -f "${SCRIPT_DIR}/${LASTTIME_ROS2_SCRIPT}" ]]; then
   exit 1
 fi
 
-FT_AGENT_EXECUTION_LOCK_FILE="${FT_AGENT_EXECUTION_LOCK_FILE:-${SCRIPT_DIR}/ft_agent_state/massage_execution.lock}"
-mkdir -p "$(dirname "${FT_AGENT_EXECUTION_LOCK_FILE}")"
-exec flock --exclusive --nonblock --conflict-exit-code 75 --no-fork \
-  "${FT_AGENT_EXECUTION_LOCK_FILE}" \
-  "${PYTHON_BIN}" "${LASTTIME_ROS2_SCRIPT}" "$@"
+exec "${PYTHON_BIN}" "${LASTTIME_ROS2_SCRIPT}" "$@"

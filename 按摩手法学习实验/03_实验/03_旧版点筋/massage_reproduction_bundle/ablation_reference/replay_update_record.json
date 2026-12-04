@@ -1,0 +1,12 @@
+{
+  "source_animation": "D:\\massage\\tmp\\midterm_user_notes_2026-09-11\\source_assets\\page13_13_image14.GIF",
+  "force_reference_source": "point15_unified_retune_v1_2026-09-11/models/refit_fsr_kmp_two_module.json",
+  "frames": 101,
+  "duration_ms_per_frame": 80,
+  "rendered_motion_unchanged": true,
+  "description": "The pre-existing motion-view pixels are preserved. Force plot is replaced by the current FSR-KMP prediction. The old posture chart is removed. Motion is not re-simulated or driven by this force reference. No hardware command is sent.",
+  "new_force_curve_range_N": [
+    -2.26471539026996,
+    26.42491834066796
+  ]
+}

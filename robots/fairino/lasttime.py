@@ -694,12 +694,14 @@ class LastTimeDemo:
         print(f"采样了{len(pixels)}个像素点")
 
         valid_pixels = []
+        valid_sample_indices = []
         points_cam = []
-        for u, v in pixels:
+        for sample_index, (u, v) in enumerate(pixels):
             p3 = self.detector.get_point3d_from_depth(float(u), float(v), self.stable_depth_frame)
             if p3 is None:
                 continue
             valid_pixels.append((float(u), float(v)))
+            valid_sample_indices.append(sample_index)
             points_cam.append(np.asarray(p3, dtype=np.float64))
 
         print(f"转换为{len(points_cam)}个3D点")
@@ -777,6 +779,7 @@ class LastTimeDemo:
             frames.append(
                 {
                     "index": idx,
+                    "sample_index": valid_sample_indices[idx],
                     "pixel": valid_pixels[idx],
                     "point_mm": point_robot_mm.tolist(),
                     "tool_z_unit": tool_z_unit.tolist(),

@@ -1,0 +1,38 @@
+{
+  "filter_hz": 2.0,
+  "filter_order": 4,
+  "filter_grid_hz": 100.0,
+  "reference_phase_samples": [
+    40,
+    121,
+    40
+  ],
+  "evaluation_samples": 201,
+  "gmm_components": 5,
+  "gmm_regularization": 0.0001,
+  "gmm_max_iterations": 320,
+  "dmp_bases": 35,
+  "dmp_ridge": 1e-06,
+  "single_recording_groups": {
+    "R06": "R06_R07",
+    "R07": "R06_R07"
+  },
+  "model": "deterministic phase-ordered GMM initialization, no parameter selection",
+  "test_domain": "retrospectively phase-normalized measured contact observations",
+  "nominal_reference": "engineering reference includes fitted data; separate from models assessed in held-out evaluation",
+  "inputs_sha256": {
+    "数据采集/processed/DF_多通道动作.csv": "93a32381ad2117505c086518c5ba814f86886e6ff465e251fadc223cade1fa48",
+    "数据采集/processed/S_多通道动作.csv": "ca6dc42368f4973bff8f0f6e073a733c56981ce9db89ca0c69a9a16a84b5770d",
+    "数据采集/processed/R_多通道动作.csv": "99df8d55050a485193fd8b2c4a18ac530fb190f1378f15682a222062859adca5"
+  },
+  "software_sha256": {
+    "newdata/run_multichannel_pilot.py": "fd8143788ba8d254b91f40df572f91226293c70f150550950d5d94bb349e494c",
+    "massage_reproduction_bundle/code/train_formal_imitation.py": "1d8f413794f5415b64dbcb3eb67c463ec385b3052bda5d186780ea6201028272"
+  },
+  "environment": {
+    "python": "3.13.5",
+    "numpy": "2.1.3",
+    "scipy": "1.15.3"
+  },
+  "random_seeds": []
+}

@@ -1,0 +1,32 @@
+[
+  {
+    "motion": "DF",
+    "duration_s": 6.930000000000001,
+    "loaded_normal_rmse_N": 1.6640394095862279,
+    "peak_normal_N": 17.26283598853879,
+    "final_normal_N": 0.0,
+    "loaded_contact_loss_s": 0.0,
+    "loaded_tangent_rmse_mm": 1.4239771067559892,
+    "loaded_attitude_rmse_deg": 0.7744311634705675
+  },
+  {
+    "motion": "S",
+    "duration_s": 7.760000000000001,
+    "loaded_normal_rmse_N": 0.6484779028029828,
+    "peak_normal_N": 12.828543206643385,
+    "final_normal_N": 0.0,
+    "loaded_contact_loss_s": 0.0,
+    "loaded_tangent_rmse_mm": 0.47371089301335334,
+    "loaded_attitude_rmse_deg": 0.19945295188186568
+  },
+  {
+    "motion": "R",
+    "duration_s": 11.85,
+    "loaded_normal_rmse_N": 1.3721261972537062,
+    "peak_normal_N": 13.762047474164788,
+    "final_normal_N": 0.0,
+    "loaded_contact_loss_s": 0.0,
+    "loaded_tangent_rmse_mm": 1.1466067696152547,
+    "loaded_attitude_rmse_deg": 0.709996067937757
+  }
+]

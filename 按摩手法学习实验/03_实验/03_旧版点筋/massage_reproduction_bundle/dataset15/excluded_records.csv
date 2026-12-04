@@ -1,0 +1,6 @@
+sample_id,group_id,right_censored,reason,final_raw_Fz_N
+D01,7_B_D_0803101024,True,missing_recorded_contact_boundary,-27.39
+D06,7_B_D_0803101156,True,missing_recorded_contact_boundary,-25.25
+D09,7_B_D_0803101313,True,missing_recorded_contact_boundary,-22.41
+D15,7_B_D_0803102724,True,missing_recorded_contact_boundary,-0.55
+D19,7_B_D_0803102756,True,missing_recorded_contact_boundary,-2.23

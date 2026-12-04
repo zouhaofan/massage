@@ -1,0 +1,156 @@
+膀胱经贴条录像整理、去贴条、训练与测试操作说明
+
+本次直接使用已经录好的 6 段录像。所有命令都在 /home/franka/massage 执行，
+数据继续放在原来的 bladder_seg_work 下。下面从抽帧开始，全程无需打开相机。
+
+一、确认原始录像
+
+cd /home/franka/massage
+ls bladder_seg_work/clips/*/taped/clip.json
+
+现有片段是 S001_C01、S001_C02、S002_C01、S002_C02、S003_C01、S003_C02。
+每个片段目录下的 taped 保存贴条彩色视频 color.avi、逐帧对齐的 16 位深度
+depth.zip 和相机、时间戳信息 clip.json。这三份文件一起用于抽帧。
+各片段的 clean 是另行实拍的无贴条录像，本次靠 --taped-only 跳过。
+
+如果终端找不到 seg，把命令开头的 seg 改成 ./seg。训练前可用 seg check
+查看 CUDA 和预训练权重。抽帧和去贴条只需读取本地文件。
+
+二、批量抽帧并标注四条贴线
+
+以下命令按每秒 20 帧抽取现有录像。每段约 60 秒，每隔 50 毫秒取一张原视频帧，
+每段抽 1200 张，6 段合计 7200 张，依次编号 F0001 到 F1200。
+
+for clip in S001_C01 S001_C02 S002_C01 S002_C02 S003_C01 S003_C02; do
+  seg extract "$clip" --fps 20 --taped-only || break
+done
+
+每张抽帧图保存在 bladder_seg_work/raw/ 下，以片段名与帧序号命名。
+例如 S003_C02_F0060/taped/ 保存这张图的 color.png、depth.png 和 camera.json。
+四条贴线按画面从上到下对应左外、左内、右内、右外。识别成功时，样本目录会生成
+mask.png 和 YOLO 多边形 label.txt。识别不明确的帧保留贴条原图，构建数据集时跳过。
+
+抽帧命令会自动读取 bladder_seg_work/label_config/ 中与原录像匹配的位置参考。
+S001_C01 使用已有参考，S001_C02 使用多种姿势的参考线，S003_C02 使用黄色贴线
+的色彩参考。重抽这批原录像时保留这些 JSON。
+
+在相同帧率下可重复执行 extract，程序会复用已抽出的原图。更改帧率会改变样本
+编号对应的原视频帧，程序会提示抽帧选择不同。复现本次数据请继续用 --fps 20。
+需要整批重来时，先移走旧的 raw、annotations 和输出数据集目录，保留 clips、
+label_config 和 models，再运行本节抽帧命令和下一节构建命令。
+
+本次抽帧与标注结果
+
+  片段         抽帧数   有效标注
+  S001_C01      1200       1200
+  S001_C02      1200       1200
+  S002_C01      1200       1200
+  S002_C02      1200       1200
+  S003_C01      1200       1200
+  S003_C02      1200       1200
+  合计          7200       7200
+
+逐帧状态和跳过原因在 bladder_seg_work/annotations/片段编号.json。
+终端每段应显示 Auto labels: 1200/1200。
+
+三、导出贴条和去贴条配对数据集
+
+本次数据集已生成在 bladder_seg_work/dataset_v1，可直接查看或跳到第四节训练。
+从头生成同一套数据时，在目标目录尚未建立的情况下运行：
+
+seg build --taped-only --output bladder_seg_work/dataset_v1 \
+  --val-subjects S002 --test-subjects S003 --rgbd --workers 12
+
+如果 dataset_v1 已经存在，需要重新导出时，把 --output 改为一个新目录，例如
+bladder_seg_work/dataset_v2。之后的训练和评估命令也要使用相同的新目录。
+--workers 12 会并行修补并导出样本，较少核心的电脑可改成 --workers 4，
+也可省略该参数使用单进程。
+
+构建阶段用四条贴线掩膜修补同一帧的彩色图，在对应深度区域做局部插值，四条经线的
+标注坐标沿用原图。--taped-only 让训练、验证、测试统一从贴条帧生成配对图。
+划分按受试者进行。S001 训练 2400 对，S002 验证 2400 对，S003 测试 2400 对。
+同一受试者的两个片段都落在同一集合。
+
+dataset_v1 中的主要文件
+
+  taped_images/train、val、test   贴条 RGB 原图
+  images/train、val、test         同帧去贴条 RGB 图，供模型训练和评估
+  labels/train、val、test         四条经线的 YOLO 分割标注
+  masks/train、val、test          四类经线像素掩膜
+  depth/train、val、test          同帧 16 位深度，贴条附近做了局部插值
+  camera/train、val、test         相机参数
+  rgbd/                           --rgbd 导出的四通道 TIFF 和对应标注
+  data.yaml                       RGB 模型所用的数据集配置
+  manifest.json                   样本编号、受试者、划分、原视频帧与输入来源
+
+同一帧在两个图片目录下文件名相同。例如下面两张可以直接并排查看：
+
+  bladder_seg_work/dataset_v1/taped_images/test/S003_C02_F0060.png
+  bladder_seg_work/dataset_v1/images/test/S003_C02_F0060.png
+
+修补区域用周围像素估计。抽查时可同时打开 masks 下的同名图，确认贴线位置、
+端点、残留和修补纹理。当前 7200 对都是裸背，清单把修复图来源标为 repaired。
+
+四、训练
+
+第一阶段按受试者划分训练 RGB 模型。S001 的 2400 张用于训练，S002 的 2400 张
+用于选最佳权重，S003 的 2400 张在第五节用于独立测试。模型输入使用去贴条图，
+贴条原图提供四条经线的分割标注。
+
+seg train --dataset bladder_seg_work/dataset_v1 --epochs 24 --batch 32 --imgsz 640 --device 0
+
+默认预训练权重位于 bladder_seg_work/models/yolo26n-seg.pt。
+每次训练完成时，终端最后一行会打印本次实际的 best.pt 路径。
+RGB 训练目录在 bladder_seg_work/runs/yolo26n-seg-rgb 下。重复训练时目录编号可能增加。
+本次 GPU 在第 13 轮发生驱动错误，已保存前 12 轮的检查点。用其中的
+bladder_seg_work/runs/yolo26n-seg-rgb/weights/best.pt 做第五节的独立测试。
+
+第二阶段在完成第五节的独立测试后，再用全部 7200 对样本微调 RGB-D 模型。
+dataset_v1/rgbd/data_all.yaml 的 train 同时列出三个集合，提供修复后的彩色图
+和深度通道。本次 GPU 故障后，用 CPU 版 PyTorch 在 320 分辨率下跑一轮全量微调。
+下面的命令把 CPU 版 PyTorch 装到独立的临时目录，项目原有 Python 环境仍可使用。
+
+RGB_WEIGHTS="/home/franka/massage/bladder_seg_work/runs/yolo26n-seg-rgb/weights/best.pt"
+CPU_TORCH=$(mktemp -d /tmp/bladder_cpu_torch.XXXXXX)
+env/.venv/bin/python -m pip install --no-deps --target "$CPU_TORCH" \
+  --index-url https://download.pytorch.org/whl/cpu 'torch==2.5.1+cpu' 'torchvision==0.20.1+cpu'
+PYTHONPATH="$CPU_TORCH${PYTHONPATH:+:$PYTHONPATH}" CUDA_VISIBLE_DEVICES="" \
+  env/.venv/bin/python env/.venv/bin/yolo segment train \
+  data="$PWD/bladder_seg_work/dataset_v1/rgbd/data_all.yaml" \
+  model="$RGB_WEIGHTS" epochs=1 imgsz=320 batch=24 device=cpu \
+  project="$PWD/bladder_seg_work/runs" name=yolo26n-seg-rgbd-all \
+  val=False workers=4 seed=42 mask_ratio=2 plots=False amp=False \
+  fliplr=0.0 flipud=0.0 mosaic=0.0 mixup=0.0 cutmix=0.0 copy_paste=0.0 \
+  degrees=0.0 translate=0.05 scale=0.10 optimizer=AdamW lr0=0.0005 lrf=0.1 warmup_epochs=0.5
+
+全量模型使用训练目录下的 weights/last.pt。全量模型已经见过这批数据中的三个
+受试者，独立测试报告以第一阶段的 RGB 权重为准。若重新构建数据集，沿用相对路径
+images/train、images/val、images/test 重新配置 data_all.yaml，path 指向对应的 rgbd 目录。
+
+五、评估测试集和查看单帧结果
+
+先在终端执行下面命令，按提示粘贴 RGB 训练刚打印的完整 best.pt 路径，再按回车。
+每次新开终端都要重新设置 WEIGHTS 和 STAMP。
+
+read -r -p "粘贴 RGB 训练输出的 best.pt 路径： " WEIGHTS
+ls -l "$WEIGHTS"
+STAMP=$(date +%Y%m%d_%H%M%S)
+
+确认 ls 找到了该文件，再运行评估：
+
+seg evaluate --dataset bladder_seg_work/dataset_v1 \
+  --weights "$WEIGHTS" --imgsz 640 --output "bladder_seg_work/eval_rgb_${STAMP}.json"
+
+如果 GPU 不可用，可用上面安装的 CPU 版 PyTorch 执行。给命令加上
+PYTHONPATH="$CPU_TORCH${PYTHONPATH:+:$PYTHONPATH}" 前缀，并在命令末尾加 --device cpu。
+
+下面在测试集的一个去贴条样本上导出经线预览和三维坐标：
+
+seg predict S003_C02_F0060 --taped-only --weights "$WEIGHTS" --imgsz 640 \
+  --output "bladder_seg_work/pred_S003_C02_F0060_${STAMP}"
+
+评估 JSON 包含检出数、覆盖率和定位误差。预测目录里的 preview.png 显示模型
+预测的经线，paths.json 保存二维点和三维坐标。查看全量 RGB-D 模型的单帧预览时，
+把 WEIGHTS 设为该次全量训练的 last.pt，把 --imgsz 改成 320，再更新 STAMP 和预览目录名。
+本次评估分数反映模型在同类修复图上的表现。现场无贴条画面的检测效果需要用
+实拍无贴条图另行验证。

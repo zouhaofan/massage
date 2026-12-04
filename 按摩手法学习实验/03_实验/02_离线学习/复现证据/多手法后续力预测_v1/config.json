@@ -1,0 +1,78 @@
+{
+  "settings": {
+    "DF": {
+      "prefix_s": 1.65,
+      "horizons_s": [
+        0.85,
+        1.7
+      ],
+      "anchor": 1
+    },
+    "S": {
+      "prefix_s": 0.9,
+      "horizons_s": [
+        1.0,
+        2.0
+      ],
+      "anchor": null
+    },
+    "R": {
+      "prefix_s": 3.0,
+      "horizons_s": [
+        1.05,
+        2.0
+      ],
+      "anchor": 2
+    },
+    "future_start_offset_s": 0.05,
+    "target_samples": 81,
+    "recent_mean_s": 0.35,
+    "recent_trend_s": 0.7,
+    "trend_decay_s": 0.4,
+    "adaptive_period_factor": [
+      0.78,
+      1.22
+    ],
+    "adaptive_period_grid": 55,
+    "adaptive_prior_penalty": 0.04,
+    "harmonic_ridge": [
+      0.0,
+      0.035,
+      0.006,
+      0.006
+    ],
+    "selection_metric": "mean grouped force-vector RMSE",
+    "prefix_stress_offsets_s": {
+      "DF": [
+        -0.15,
+        0.0,
+        0.15
+      ],
+      "S": [
+        -0.15,
+        0.0,
+        0.15
+      ],
+      "R": [
+        -0.25,
+        0.0,
+        0.25
+      ]
+    }
+  },
+  "random_seed": null,
+  "data": "only contiguous jointly measured contact, fitted values excluded",
+  "split": "nested leave-one-recording-out, R06/R07 jointly held out",
+  "truth": "raw suffix values interpolated after cut; forecasting functions take prefix only",
+  "S_direction": "yaw alignment is recalculated from measured prefix only",
+  "inputs_sha256": {
+    "DF_多通道动作.csv": "93a32381ad2117505c086518c5ba814f86886e6ff465e251fadc223cade1fa48",
+    "S_多通道动作.csv": "ca6dc42368f4973bff8f0f6e073a733c56981ce9db89ca0c69a9a16a84b5770d",
+    "R_多通道动作.csv": "99df8d55050a485193fd8b2c4a18ac530fb190f1378f15682a222062859adca5"
+  },
+  "software_sha256": {
+    "run_prefix_forecast.py": "d1bf1984b206c58855410a615916d77921bec8d931ace01b2db0463c0e817ecb",
+    "run_cycle_alignment.py": "3b614291c1f42e1a3d43723210b974ee186591935f62310fde68cac90aa4e6a7",
+    "run_multichannel_pilot.py": "fd8143788ba8d254b91f40df572f91226293c70f150550950d5d94bb349e494c"
+  }
+}

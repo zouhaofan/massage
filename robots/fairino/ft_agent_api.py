@@ -14,6 +14,7 @@ import socket
 import time
 from collections import deque
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -21,11 +22,12 @@ import cv2
 import numpy as np
 
 import ft
+from depth_exposure import DepthExposure, meter_back
 
 
 BACK_DETECTION_TIMEOUT_S = float(os.environ.get("BACK_DETECTION_TIMEOUT_S", "30.0"))
 BACK_STABLE_FRAMES = int(os.environ.get("BACK_STABLE_FRAMES", "5"))
-BACK_DEPTH_WINDOW = 5
+BACK_DEPTH_WINDOW = 9
 BACK_MAX_CAPTURE_ATTEMPTS = 3
 DETECTION_WINDOW_X = int(os.environ.get("FT_DETECTION_WINDOW_X", "60"))
 DETECTION_WINDOW_Y = int(os.environ.get("FT_DETECTION_WINDOW_Y", "80"))
@@ -42,12 +44,23 @@ SHUN_TRACE_HZ = 20.0
 SHUN_TRACE_MAX_SAMPLES = 1000
 BACK_SHUN_FEEDBACK_STEP_MM = 4.0
 BACK_SHUN_FEEDBACK_STEP_DEG = 3.0
-BACK_SHUN_OVERPRESSURE_MARGIN_N = 3.0
 BACK_SHUN_PRESSURE_RELIEF_STEP_MM = 0.5
 BACK_SHUN_MAX_PRESSURE_RELIEF_STEPS = 3
+BACK_RECHECK_TIMEOUT_S = 12.0
+BACK_REDETECT_MAX_CAPTURES = 4
+BACK_RECHECK_MAX_SHIFT_MM = 12.0
+BACK_RECHECK_MAX_RESIDUAL_MM = 4.0
+BACK_RECHECK_MAX_NORMAL_CHANGE_DEG = 12.0
+BACK_LOCAL_DEPTH_FRAMES = 7
+BACK_LOCAL_DEPTH_CONSENSUS = BACK_LOCAL_DEPTH_FRAMES // 2 + 1
+BACK_LOCAL_DEPTH_TIMEOUT_S = 1.2
 CAMERA_TO_ROBOT_FILE = (
     Path(ft.__file__).resolve().parents[2] / "shared" / "calibration" / "camera_to_robot.json"
 )
+
+
+class BackTrajectoryMoved(RuntimeError):
+    """Multiple local depth anchors have moved outside the locked envelope."""
 
 
 class _FusedBackDepth:
@@ -469,23 +482,27 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
             print(f"[Agent] 语音力度调整已到边界: {new_force:.1f}N")
         return result
 
-    def capture_back_trajectory(self, timeout_s=None, stable_frames=None, display=False):
+    def capture_back_trajectory(self, timeout_s=None, stable_frames=None, display=False, *, allow_isolated=False):
         timeout_s = BACK_DETECTION_TIMEOUT_S if timeout_s is None else float(timeout_s)
         stable_frames = BACK_STABLE_FRAMES if stable_frames is None else max(1, int(stable_frames))
         display = bool(display)
         print("等待背部膀胱经检测稳定...")
         print(
-            f"背部参数: stable_frames={stable_frames}, "
+            f"背部参数: stable_frames={max(stable_frames, BACK_DEPTH_WINDOW)}, "
+            f"depth_window={BACK_DEPTH_WINDOW}, "
             f"timeout={timeout_s:.1f}s, min_depth_ratio={ft.BACK_MIN_DEPTH_RATIO:.2f}"
         )
 
         if self.detector is None:
             self.init_vision()
 
+        exposure = DepthExposure.from_profile(self.detector.profile)
         stable_count = 0
         depth_window = deque(maxlen=BACK_DEPTH_WINDOW)
         attempts = 0
         deadline = time.monotonic() + timeout_s
+        longest_stable_run = 0
+        camera_timeouts = 0
 
         if display:
             try:
@@ -496,7 +513,16 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
 
         try:
             while time.monotonic() < deadline:
-                frames = self.detector.pipeline.wait_for_frames()
+                wait_ms = max(1, min(500, int((deadline - time.monotonic()) * 1000)))
+                try:
+                    frames = self.detector.pipeline.wait_for_frames(timeout_ms=wait_ms)
+                except RuntimeError as exc:
+                    if "didn't arrive" not in str(exc).lower():
+                        raise
+                    camera_timeouts += 1
+                    stable_count = 0
+                    depth_window.clear()
+                    continue
                 native_depth = frames.get_depth_frame()
                 frames = self.detector.align.process(frames)
                 depth_frame = frames.get_depth_frame()
@@ -509,9 +535,12 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                 img = np.asanyarray(color_frame.get_data())
                 self.frame_idx += 1
                 analysis = self._analyze_visual_frame(img)
+                visual_status = analysis["visual_status"]
                 analysis = self._attach_back_depth_samples(analysis, depth_frame, require_depth=True)
-                ready = bool(analysis.get("visual_motion_ready", False))
+                exposure_settling = meter_back(exposure, visual_status, analysis, time.monotonic())
+                ready = bool(analysis.get("visual_motion_ready", False)) and not exposure_settling
                 stable_count = stable_count + 1 if ready else 0
+                longest_stable_run = max(longest_stable_run, stable_count)
                 if ready:
                     depth_window.append((
                         np.asanyarray(native_depth.get_data()).copy(),
@@ -522,6 +551,8 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                     depth_window.clear()
                 depth_window_ready = len(depth_window) == BACK_DEPTH_WINDOW
                 tracking_label = "READY" if ready else str(analysis.get("visual_status", "search")).upper()
+                if exposure_settling:
+                    tracking_label = "EXPOSURE"
                 self._set_preview_tracking_state(
                     spine_line=analysis.get("spine_line"),
                     meridian_lines=analysis.get("meridian_lines"),
@@ -535,7 +566,7 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                     self._draw_command_banner(
                         detection,
                         [
-                            f"BACK | status={tracking_label} | stable={stable_count}/{stable_frames}",
+                            f"BACK | status={tracking_label} | stable={stable_count}/{max(stable_frames, BACK_DEPTH_WINDOW)}",
                             "s lock now | q quit",
                         ],
                     )
@@ -551,7 +582,9 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                     continue
                 attempts += 1
                 print(f"背部检测候选 {attempts}/{BACK_MAX_CAPTURE_ATTEMPTS}，检查深度和法向")
-                if self._check_back_capture(img, depth_frame.get_units(), depth_window, analysis):
+                if self._check_back_capture(
+                    img, depth_frame.get_units(), depth_window, analysis, allow_isolated=allow_isolated,
+                ):
                     return True
                 if attempts >= BACK_MAX_CAPTURE_ATTEMPTS:
                     print("背部检测候选均未通过质量检查")
@@ -559,16 +592,21 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                 stable_count = 0
                 depth_window.clear()
 
-            print("背部膀胱经检测超时")
+            print(
+                f"背部膀胱经检测超时：最长连续有效帧={longest_stable_run}，"
+                f"需要={max(stable_frames, BACK_DEPTH_WINDOW)}，相机取帧超时={camera_timeouts}，已检查候选={attempts}"
+            )
             return False
         finally:
+            if exposure is not None:
+                exposure.restore()
             if display:
                 try:
                     cv2.destroyWindow("Detection")
                 except Exception:
                     pass
 
-    def _check_back_capture(self, image, scale_m, depth_window, analysis):
+    def _check_back_capture(self, image, scale_m, depth_window, analysis, *, allow_isolated=False):
         raw_frames, aligned_frames, timestamps_ms = zip(*depth_window)
         aligned_depth = np.stack(aligned_frames)
         self.stable_depth_frame = _FusedBackDepth(aligned_depth, scale_m)
@@ -588,12 +626,233 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
             if self.capture_trajectory():
                 self._annotate_back_depth_diagnostics()
                 candidate_frames = list(self.massage_frames)
-                accepted = self._filter_back_trajectory_quality()
+                accepted = self._filter_back_trajectory_quality(check_continuity=not allow_isolated)
             return accepted
         finally:
             self._save_back_depth_diagnostics(
                 raw_frames, aligned_depth, timestamps_ms, scale_m, analysis, candidate_frames, accepted
             )
+
+    @staticmethod
+    def _back_contact_alignment(locked, fresh, *, allow_isolated=False):
+        """Check that the fresh path is the same meridian with a small coherent shift."""
+        def sample_index(frame):
+            return int(frame.get("sample_index", frame["index"]))
+
+        old_by_index = {sample_index(frame): frame for frame in locked}
+        new_by_index = {sample_index(frame): frame for frame in fresh}
+        common = old_by_index.keys() & new_by_index.keys()
+        budget = min(2, len(locked) // 5) if allow_isolated else 0
+        missing = old_by_index.keys() - new_by_index.keys()
+        if (len(old_by_index) != len(locked) or len(new_by_index) != len(fresh)
+                or len(common) < 3 or len(missing) > budget
+                or (not allow_isolated and old_by_index.keys() != new_by_index.keys())):
+            raise RuntimeError("复核的点号不完整或与锁定轨迹不一致")
+        matched = [frame for frame in locked if sample_index(frame) in common]
+        ordered = [new_by_index[sample_index(frame)] for frame in matched]
+        delta = np.asarray([frame["point_mm"] for frame in ordered], dtype=float) - np.asarray(
+            [frame["point_mm"] for frame in matched], dtype=float,
+        )
+        if delta.shape != (len(matched), 3) or not np.isfinite(delta).all():
+            raise RuntimeError("复核得到无效三维坐标")
+        median = np.median(delta, axis=0)
+        shift = float(np.linalg.norm(median))
+        displacements = np.linalg.norm(delta, axis=1)
+        residuals = np.linalg.norm(delta - median, axis=1)
+        normals = [
+            (ft._normalize_vec(old["tool_z_unit"]), ft._normalize_vec(new["tool_z_unit"]))
+            for old, new in zip(matched, ordered)
+        ]
+        if any(a is None or b is None or not np.isfinite(a).all() or not np.isfinite(b).all()
+               for a, b in normals):
+            raise RuntimeError("复核得到无效法向")
+        angles = [ft._angle_between_unit_vectors(a, b) for a, b in normals]
+        accepted = {
+            sample_index(frame): (frame, residual, angle)
+            for frame, distance, residual, angle in zip(ordered, displacements, residuals, angles)
+            if distance <= BACK_RECHECK_MAX_SHIFT_MM and residual <= BACK_RECHECK_MAX_RESIDUAL_MM
+            and angle <= BACK_RECHECK_MAX_NORMAL_CHANGE_DEG
+        }
+        max_displacement = float(displacements.max())
+        if shift > BACK_RECHECK_MAX_SHIFT_MM or len(locked) - len(accepted) > budget:
+            raise RuntimeError(
+                f"点位变化过大 (整体={shift:.1f}mm, 单点最大={max_displacement:.1f}mm, "
+                f"局部偏差={residuals.max():.1f}mm, 法向={max(angles):.1f}°)"
+            )
+        revised = [
+            dict(accepted[sample_index(frame)][0], index=frame["index"]) if sample_index(frame) in accepted
+            else dict(frame, back_local_recheck=True)
+            for frame in locked
+        ]
+        return revised, shift, max(item[1] for item in accepted.values()), max(item[2] for item in accepted.values())
+
+    def _recapture_back_contact_frames(self, locked, *, allow_isolated=False):
+        # A separate detector leaves the current trajectory untouched until
+        # the new observations and the subsequent motion preflight succeed.
+        probe = FTMassageAgentInterface("back")
+        try:
+            if not probe.demo.capture_back_trajectory(
+                timeout_s=BACK_RECHECK_TIMEOUT_S, allow_isolated=allow_isolated,
+            ):
+                raise RuntimeError("未得到稳定的背部深度")
+            return self._back_contact_alignment(
+                locked, probe.demo.massage_frames, allow_isolated=allow_isolated,
+            )
+        finally:
+            probe.close_vision()
+
+    def _redetect_back_contact_frames(self, checkpoint):
+        probe = FTMassageAgentInterface("back")
+        try:
+            previous = None
+            last_error = "尚未取得两轮连续有效轨迹"
+            for attempt in range(1, BACK_REDETECT_MAX_CAPTURES + 1):
+                checkpoint(f"保持悬空，自动重检膀胱经第 {attempt}/{BACK_REDETECT_MAX_CAPTURES} 轮")
+                if not probe.demo.capture_back_trajectory(timeout_s=BACK_RECHECK_TIMEOUT_S):
+                    previous = None
+                    last_error = "本轮未取得稳定的背部轨迹"
+                    print(f"[BackRecheck] 自动重检第 {attempt} 轮失败：{last_error}")
+                    continue
+                current = list(probe.demo.massage_frames)
+                if previous is not None:
+                    try:
+                        alignment = self._back_contact_alignment(previous, current)
+                    except (RuntimeError, ValueError, KeyError) as exc:
+                        last_error = str(exc)
+                        print(f"[BackRecheck] 自动重检第 {attempt} 轮未通过复核：{last_error}")
+                    else:
+                        probe.demo.hover_height_mm = self.hover_height_mm
+                        probe.demo.force_target_n = self.force_target_n
+                        return alignment, probe.demo.save_current_trajectory()
+                previous = current
+            raise RuntimeError(f"已用完 {BACK_REDETECT_MAX_CAPTURES} 轮采集：{last_error}")
+        finally:
+            probe.close_vision()
+
+    def _sample_local_back_depth(self, frames):
+        from yolo import LinearMeridianDetector
+
+        usable = {int(frame["index"]): frame for frame in frames if frame.get("pixel") is not None}
+        if not usable:
+            return {}, {}
+        camera = LinearMeridianDetector(depth_only=True)
+        observations = {index: [] for index in usable}
+        captured = 0
+        timeouts = 0
+        try:
+            if camera.camera_to_robot is None:
+                raise RuntimeError("缺少相机到机械臂标定矩阵")
+            deadline = time.monotonic() + BACK_LOCAL_DEPTH_TIMEOUT_S
+            for _ in range(BACK_LOCAL_DEPTH_FRAMES):
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    break
+                try:
+                    frameset = camera.pipeline.wait_for_frames(timeout_ms=min(remaining_ms, 160))
+                except RuntimeError as exc:
+                    if "didn't arrive" not in str(exc).lower():
+                        raise
+                    timeouts += 1
+                    continue
+                depth = camera.align.process(frameset).get_depth_frame()
+                if not depth:
+                    continue
+                captured += 1
+                for index, frame in usable.items():
+                    point = camera.get_point3d_from_depth(*frame["pixel"], depth)
+                    if point is None:
+                        continue
+                    robot_points = camera.transform_points_to_robot([point])
+                    if robot_points:
+                        observed = np.asarray(robot_points[0], dtype=float) * 1000.0
+                        if np.isfinite(observed).all():
+                            observations[index].append(observed)
+        finally:
+            camera.pipeline.stop()
+        stable = {}
+        counts = {}
+        for index, samples in observations.items():
+            if not samples:
+                counts[index] = (0, 0)
+                continue
+            median = np.median(samples, axis=0)
+            near = np.linalg.norm(np.asarray(samples) - median, axis=1) <= BACK_RECHECK_MAX_RESIDUAL_MM
+            agreeing = int(np.count_nonzero(near))
+            counts[index] = (len(samples), agreeing)
+            if agreeing >= BACK_LOCAL_DEPTH_CONSENSUS:
+                stable[index] = np.median(np.asarray(samples)[near], axis=0)
+        return stable, {"captured": captured, "timeouts": timeouts, "counts": counts}
+
+    def _back_visual_recheck_enabled(self):
+        return getattr(self, "force_trial_recorder", None) is not None or (
+            os.environ.get("FT_BACK_VISUAL_RECHECK", "0").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+
+    def _resolve_local_back_point(self, frame, frames):
+        if not getattr(self, "last_trajectory_path", None) or getattr(self, "massage_target", None) != "back":
+            return frame
+        point_index = int(frame["index"])
+        label = f"[BackRecheck] 点{point_index + 1}"
+        if frame.get("pixel") is None:
+            print(f"{label} 拒绝局部补采：锁定轨迹缺少像素坐标")
+            return None
+        try:
+            stable, diagnostics = self._sample_local_back_depth(frames)
+        except (RuntimeError, ValueError, OSError) as exc:
+            print(f"{label} 拒绝局部补采：采集或标定失败 ({exc})")
+            return None
+        valid, agreeing = diagnostics.get("counts", {}).get(point_index, (0, 0))
+        summary = (
+            f"对齐深度帧={diagnostics.get('captured', 0)}/{BACK_LOCAL_DEPTH_FRAMES}，"
+            f"有效={valid}，一致={agreeing}/{BACK_LOCAL_DEPTH_CONSENSUS}，"
+            f"取帧超时={diagnostics.get('timeouts', 0)}"
+        )
+        shifts = {
+            int(other["index"]): stable[int(other["index"])] - np.asarray(other["point_mm"], dtype=float)
+            for other in frames if int(other["index"]) in stable
+        }
+        if len(shifts) >= 3:
+            overall_mm = float(np.linalg.norm(np.median(list(shifts.values()), axis=0)))
+            if overall_mm > BACK_RECHECK_MAX_SHIFT_MM:
+                message = (
+                    f"{len(shifts)} 个背部点的整体偏移={overall_mm:.1f}mm，"
+                    f"超过 {BACK_RECHECK_MAX_SHIFT_MM:.1f}mm，请重新检测"
+                )
+                print(f"{label} 拒绝局部补采：{message} ({summary})")
+                raise BackTrajectoryMoved(message)
+        shift = shifts.get(point_index)
+        if shift is None:
+            reason = "有效深度不足" if valid < BACK_LOCAL_DEPTH_CONSENSUS else "有效深度不一致"
+            print(f"{label} 拒绝局部补采：{reason} ({summary})")
+            return None
+        normal, _ = self._motion_axes_from_frame(frame)
+        normal = ft._normalize_vec(normal)
+        if normal is None or not np.isfinite(normal).all():
+            print(f"{label} 拒绝局部补采：原轨迹法向无效 ({summary})")
+            return None
+        correction = float(np.dot(shift, normal))
+        tangent_mm = float(np.linalg.norm(shift - correction * normal))
+        if abs(correction) > BACK_RECHECK_MAX_RESIDUAL_MM or tangent_mm > BACK_RECHECK_MAX_RESIDUAL_MM:
+            print(
+                f"{label} 拒绝局部补采：偏移超限 "
+                f"(法向={correction:+.2f}mm，切向={tangent_mm:.2f}mm，"
+                f"上限={BACK_RECHECK_MAX_RESIDUAL_MM:.1f}mm；{summary})"
+            )
+            return None
+        revised = dict(frame, point_mm=(np.asarray(frame["point_mm"]) + correction * normal).tolist())
+        revised.pop("back_local_recheck", None)
+        print(f"{label} 局部法向修正 {correction:+.1f}mm，切向偏移={tangent_mm:.1f}mm ({summary})")
+        return revised
+
+    def _report_back_contact_recheck(self, locked):
+        if getattr(self, "massage_target", None) != "back" or not getattr(self, "last_trajectory_path", None):
+            return
+        try:
+            _, shift, residual, normal_change = self._recapture_back_contact_frames(locked)
+            print(f"[BackRecheck] 异常后复核：整体={shift:.1f}mm，局部偏差={residual:.1f}mm，法向={normal_change:.1f}°")
+        except (RuntimeError, ValueError, OSError, KeyError) as exc:
+            print(f"[BackRecheck] 异常后复核无法确认原轨迹，请重新检测：{exc}")
 
     def _save_back_depth_diagnostics(
         self, raw_frames, aligned_depth, timestamps_ms, scale_m, analysis, frames, accepted
@@ -908,21 +1167,7 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
     @staticmethod
     def _roufa_equivalent_target(start_pose, target_pose):
         """Choose the target's Euler representation nearest the current pose."""
-        start = [float(value) for value in start_pose]
-        target = [float(value) for value in target_pose]
-        candidates = (
-            target[3:6],
-            [target[3] + 180.0, 180.0 - target[4], target[5] + 180.0],
-        )
-        def euler_span(candidate):
-            return max(
-                abs(ft._shortest_angle_delta_deg(start[axis + 3], candidate[axis]))
-                for axis in range(3)
-            )
-
-        if euler_span(candidates[0]) <= euler_span(candidates[1]):
-            return target
-        return target[:3] + [ft._normalize_angle_deg(angle) for angle in candidates[1]]
+        return ft._closest_equivalent_cart_target(start_pose, target_pose)
 
     @classmethod
     def _roufa_motion_waypoints(cls, start_pose, target_pose, config, high_transit=False):
@@ -941,55 +1186,43 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
             int(math.ceil(orientation_deg / angle_step_deg)),
             int(math.ceil(euler_step_deg / angle_step_deg)),
         )
-        start = [float(value) for value in start_pose]
-        waypoints = []
-        for step_index in range(1, step_count + 1):
-            fraction = step_index / step_count
-            waypoints.append([
-                start[axis] + (target[axis] - start[axis]) * fraction
-                if axis < 3
-                else ft._normalize_angle_deg(
-                    ft._interpolate_angle_deg(start[axis], target[axis], fraction)
-                )
-                for axis in range(6)
-            ])
-        waypoints[-1] = target
-        return waypoints
+        return [
+            cls._roufa_interpolate_pose(start_pose, target, step_index / step_count)
+            for step_index in range(1, step_count)
+        ] + [target]
 
-    @classmethod
-    def _roufa_high_transit_targets(cls, start_pose, target_pose, config):
-        """Split a larger unloaded transfer into two separately guarded legs.
-
-        The total path remains bounded. Both preflight and execution use these
-        exact intermediate poses, so a validated route cannot differ from the
-        route sent to the controller.
-        """
-        target = cls._roufa_equivalent_target(start_pose, target_pose)
-        distance_mm, orientation_deg = ft._servo_interpolation_metrics(start_pose, target)
-        total_distance_limit = min(180.0, 2.0 * config.transit_max_distance_mm)
-        total_orientation_limit = min(70.0, 2.0 * config.transit_max_orientation_deg)
-        if distance_mm > total_distance_limit or orientation_deg > total_orientation_limit:
-            raise ValueError(
-                f"点间转场跨度异常：{distance_mm:.1f}mm / {orientation_deg:.1f}°，"
-                f"限值 {total_distance_limit:.0f}mm / {total_orientation_limit:.0f}°"
-            )
-        if (distance_mm <= config.transit_max_distance_mm
-                and orientation_deg <= config.transit_max_orientation_deg):
-            return [target]
-        midpoint = [
-            (float(start_pose[axis]) + float(target[axis])) / 2.0
+    @staticmethod
+    def _roufa_interpolate_pose(start_pose, target_pose, fraction):
+        return [
+            float(start_pose[axis]) + (float(target_pose[axis]) - float(start_pose[axis])) * fraction
             if axis < 3 else ft._normalize_angle_deg(
-                ft._interpolate_angle_deg(start_pose[axis], target[axis], 0.5)
+                ft._interpolate_angle_deg(start_pose[axis], target_pose[axis], fraction)
             )
             for axis in range(6)
         ]
-        for leg_start, leg_end in ((start_pose, midpoint), (midpoint, target)):
-            leg_mm, leg_deg = ft._servo_interpolation_metrics(leg_start, leg_end)
-            if leg_mm > config.transit_max_distance_mm or leg_deg > config.transit_max_orientation_deg:
-                raise ValueError(
-                    f"高位分段跨度异常：{leg_mm:.1f}mm / {leg_deg:.1f}°"
-                )
-        return [midpoint, target]
+
+    @classmethod
+    def _roufa_high_transit_targets(cls, start_pose, target_pose, config):
+        """Return the same separately guarded legs for preflight and execution."""
+        target = cls._roufa_equivalent_target(start_pose, target_pose)
+        distance_mm, orientation_deg = ft._servo_interpolation_metrics(start_pose, target)
+        # The sum of the Euler changes bounds rotation along the interpolated
+        # path, including when a small endpoint angle hides larger axis changes.
+        euler_travel_deg = sum(
+            abs(ft._shortest_angle_delta_deg(start_pose[axis], target[axis]))
+            for axis in range(3, 6)
+        )
+        if not all(map(math.isfinite, (distance_mm, orientation_deg, euler_travel_deg))):
+            raise ValueError("点间转场位姿无效")
+        leg_count = max(
+            1,
+            math.ceil(distance_mm / config.transit_max_distance_mm),
+            math.ceil(max(orientation_deg, euler_travel_deg) / config.transit_max_orientation_deg),
+        )
+        return [
+            cls._roufa_interpolate_pose(start_pose, target, index / leg_count)
+            for index in range(1, leg_count)
+        ] + [target]
 
     @staticmethod
     def _roufa_tip_clearance_mm(waypoint, frames):
@@ -1007,6 +1240,55 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
             fraction = float(np.clip(np.dot(tip - start, edge) / length_sq, 0.0, 1.0))
             minimum_mm = min(minimum_mm, float(np.linalg.norm(tip - (start + fraction * edge))))
         return minimum_mm
+
+    def _check_roufa_transit_route(self, start_pose, waypoints, frames, config, context):
+        ik_config = int(
+            (getattr(self, "back_posture_seed", None) or {}).get(
+                "ik_config", getattr(self.robot, "default_ik_config", -1)
+            )
+        )
+        check_clearance = getattr(self, "massage_target", None) == "back"
+        added_samples = 0
+
+        def solve(pose, label, check_tip=True):
+            if check_clearance and check_tip:
+                clearance_mm = self._roufa_tip_clearance_mm(pose, frames)
+                if not math.isfinite(clearance_mm) or clearance_mm < self.hover_height_mm:
+                    raise ValueError(
+                        f"{label}按摩头距背部轨迹仅 {clearance_mm:.1f}mm，"
+                        f"低于 {self.hover_height_mm:.1f}mm 悬空要求，拒绝执行"
+                    )
+            ret, joints = self.robot.inverse_kin_joints_deg(pose, config=ik_config)
+            if ret != 0 or joints is None or len(joints) != 6 or not all(map(math.isfinite, joints)):
+                raise ValueError(f"{label}逆解不可达，拒绝执行")
+            return pose, joints
+
+        def check_step(start, end, label, remaining_splits):
+            nonlocal added_samples
+            start_pose, start_joints = start
+            end_pose, end_joints = end
+            joint_step_deg = max(abs(after - before) for before, after in zip(start_joints, end_joints))
+            if joint_step_deg <= config.transit_joint_step_deg:
+                return
+            if remaining_splits == 0:
+                raise ValueError(
+                    f"{label}细分后关节跳变仍为 {joint_step_deg:.1f}°，"
+                    f"超过 {config.transit_joint_step_deg:.1f}°，拒绝执行"
+                )
+            midpoint = self._roufa_interpolate_pose(start_pose, end_pose, 0.5)
+            middle = solve(midpoint, f"{label}细分中点")
+            added_samples += 1
+            check_step(start, middle, label, remaining_splits - 1)
+            check_step(middle, end, label, remaining_splits - 1)
+
+        previous = solve(start_pose, f"{context}起点", check_tip=False)
+        for index, waypoint in enumerate(waypoints, start=1):
+            label = f"{context}第{index}段"
+            sample = solve(waypoint, label)
+            check_step(previous, sample, label, remaining_splits=4)
+            previous = sample
+        if added_samples:
+            print(f"[RouFaReach] {context}增加 {added_samples} 个检查点，关节连续性复核通过")
 
     def _move_roufa_pose_checked(
         self,
@@ -1043,10 +1325,8 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
         # can fail its independent short-move gate; no servo command is needed.
         if distance_mm <= 0.2 and orientation_deg <= 0.1:
             self.force_controller.check_limits(f"{context} 已到位检查")
-            if require_unloaded:
-                _force_n, data = self._read_force_axis(f"{context} 卸力检查")
-                if max(abs(float(value)) for value in data[:3]) > 3.0:
-                    raise RuntimeError(f"{context}: 高位转场检测到接触力，停止揉法")
+            if require_unloaded and not self._wait_force_released(f"{context} 卸力检查"):
+                raise RuntimeError(f"{context}: 高位转场检测到残余接触力，停止揉法")
             return True
         if not getattr(self.robot, "_servo_interpolation_available", False):
             raise RuntimeError(f"{context}: 平滑插值不可用，拒绝回退到普通 MoveCart")
@@ -1054,6 +1334,9 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
         waypoints = self._roufa_motion_waypoints(
             start_pose, pose, config, high_transit=require_unloaded
         )
+        if require_unloaded:
+            return self._move_roufa_unloaded(start_pose, waypoints, context, config)
+
         for step_index, waypoint in enumerate(waypoints, start=1):
             request = self._agent_control_checkpoint(
                 message=f"{context}: 分段{step_index}/{len(waypoints)}准备运动",
@@ -1062,27 +1345,11 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
             if request in {"pause_pending", "stop_pending"} and not self._is_hover_pause_context(context):
                 return False
             self.force_controller.check_limits(f"{context} 分段{step_index}运动前")
-            if require_unloaded:
-                _force_n, data = self._read_force_axis(f"{context} 分段{step_index}卸力检查")
-                if max(abs(float(value)) for value in data[:3]) > 3.0:
-                    raise RuntimeError(f"{context}: 高位转场检测到接触力，停止揉法")
-                if not self._pose_ik_ok(waypoint):
-                    raise RuntimeError(f"{context}: 高位转场第{step_index}段逆解不可达，停止揉法")
-            if max_distance_mm <= 8.0:
-                _tangent_n, release = self._check_roufa_tangential_force(
-                    f"{context} 分段{step_index}运动前", config
-                )
-                if release:
-                    raise RuntimeError(f"{context}: 切向力超限，停止揉法接触运动")
             ret = self.robot.MoveCartInterpolated(
                 desc_pos=waypoint,
                 tool=ft.ROS2_TOOL,
                 user=ft.ROS2_USER,
-                vel=(
-                    config.transit_speed_percent
-                    if require_unloaded
-                    else config.motion_speed_percent
-                ),
+                vel=config.motion_speed_percent,
                 controller_feedback=True,
             )
             if ret != 0:
@@ -1091,16 +1358,53 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                     f"(err={ret})，拒绝 MoveCart 回退"
                 )
             self.force_controller.check_limits(f"{context} 分段{step_index}运动后")
-            if require_unloaded:
-                _force_n, data = self._read_force_axis(f"{context} 分段{step_index}卸力检查")
-                if max(abs(float(value)) for value in data[:3]) > 3.0:
-                    raise RuntimeError(f"{context}: 高位转场检测到接触力，停止揉法")
-            if max_distance_mm <= 8.0:
-                _tangent_n, release = self._check_roufa_tangential_force(
-                    f"{context} 分段{step_index}运动后", config
-                )
-                if release:
-                    raise RuntimeError(f"{context}: 切向力超限，停止揉法接触运动")
+        return True
+
+    def _move_roufa_unloaded(self, start_pose, waypoints, context, config):
+        # The waypoints all lie on the same Cartesian/Euler line. Keep each
+        # IK probe, then stream several consecutive samples in one smooth move.
+        for index, waypoint in enumerate(waypoints, start=1):
+            if not self._pose_ik_ok(waypoint):
+                raise RuntimeError(f"{context}: 高位转场第{index}段逆解不可达，停止揉法")
+
+        speed = ft._scaled_robot_motion_speed(config.transit_speed_percent)
+        endpoints = []
+        block_start = start_pose
+        previous = start_pose
+        for waypoint in waypoints:
+            euler_span = max(abs(ft._shortest_angle_delta_deg(a, b))
+                             for a, b in zip(block_start[3:6], waypoint[3:6]))
+            duration = ft._servo_interpolation_duration_s(
+                block_start, waypoint, speed, euler_span_deg=euler_span,
+            )
+            if duration > 1.8 and previous is not block_start:
+                endpoints.append(previous)
+                block_start = previous
+            previous = waypoint
+        endpoints.append(waypoints[-1])
+
+        limits = (
+            self.force_controller.config.software_force_limit,
+            self.force_controller.tangential_force_limit,
+            ft.FORCE_SOFTWARE_TORQUE_LIMIT_NM,
+        )
+        for index, endpoint in enumerate(endpoints, start=1):
+            request = self._agent_control_checkpoint(
+                message=f"{context}: 连续转场 {index}/{len(endpoints)}",
+                safe_to_pause=False,
+            )
+            if request in {"pause_pending", "stop_pending"}:
+                return False
+            if not self._wait_force_released(f"{context} 转场前卸力检查"):
+                raise RuntimeError(f"{context}: 高位转场检测到残余接触力，停止揉法")
+            ret = self.robot.MoveCartInterpolated(
+                desc_pos=endpoint, vel=config.transit_speed_percent,
+                controller_feedback=True, retract_force_limits=limits, unloaded_transit=True,
+            )
+            if ret != 0:
+                raise RuntimeError(f"{context}: 高位连续转场失败 (err={ret})")
+            if not self._wait_force_released(f"{context} 转场后卸力检查"):
+                raise RuntimeError(f"{context}: 高位转场检测到残余接触力，停止揉法")
         return True
 
     def _move_to_roufa_released_hover(self, frame, context, config, retract=False):
@@ -1108,11 +1412,9 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
 
         Position tolerance alone is insufficient near a compliant dummy: the
         tool can be numerically close to its hover pose while still touching.
-        Do not start another local ellipse until the residual normal force is
-        suitably below the rubbing target; retreat farther along the verified
-        outward normal if necessary.
+        Check the shared release limits before starting another local ellipse.
+        Retreat farther along the verified outward normal if necessary.
         """
-        release_limit_n = max(0.8, min(2.0, self._current_force_target_n() * 0.5))
         # All offsets point away from the body.  The terminal offset is a
         # bounded safety retreat, not a new contact movement.
         for extra_retreat_mm in (0.0, 5.0, 10.0, 15.0, 20.0):
@@ -1130,18 +1432,8 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
             if not moved:
                 return False
             time.sleep(max(0.05, float(self.force_controller._monitor_period)))
-            press_n, data = self._read_force_axis(f"{label} 卸力检查")
-            if press_n <= release_limit_n:
-                print(
-                    f"[Force] {context}: 悬空位已卸力 "
-                    f"Fx={data[0]:.2f} Fy={data[1]:.2f} Fz={data[2]:.2f}N, "
-                    f"press={press_n:.2f}N"
-                )
+            if self._wait_force_released(f"{label} 卸力检查"):
                 return True
-            print(
-                f"[Force] {context}: 悬空位仍有残余接触力 "
-                f"press={press_n:.2f}N > {release_limit_n:.2f}N"
-            )
         print(
             f"[Force] {context}: 追加退离20mm后仍未卸力，停止揉法以避免带力转场"
         )
@@ -1166,8 +1458,7 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
         if distance > 70.0 or angle > 5.0:
             raise RuntimeError(f"{context}: 退离超出已验证的运动范围")
 
-        # Preserve the existing force limits during withdrawal, including recovery
-        # from a rubbing-specific lateral force fault.
+        # Check the general force limits throughout withdrawal.
         self.force_controller.check_limits(f"{context} 连续退离前")
         ret = self.robot.MoveCartInterpolated(
             desc_pos=pose,
@@ -1714,26 +2005,42 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
         max_offset = max(float(self.force_approach_max_offset_mm), float(ft.FORCE_CONTACT_OFFSET_MM))
         current_frame = start
         record_retract_frame(start)
-        for step in range(steps + 1):
+        # Begin with a short probe after each recontact. Slow further when the
+        # last advance raised pressure, even if it is still within tolerance.
+        full_increment = 1.0 / steps
+        fraction = 0.0
+        previous_pressure = None
+        increment = full_increment / 2.0
+        step = 0
+        recontacted = False
+        while True:
+            at_end = fraction >= 1.0 - 1e-9
+            relieved = False
             for relief_step in range(BACK_SHUN_MAX_PRESSURE_RELIEF_STEPS + 1):
-                pressure, force = self._read_trial_force_axis(context, "stroke")
+                pressure, _ = self._read_trial_force_axis(context, "stroke")
+                if relief_step == 0:
+                    pressure_before_relief = pressure
                 target = self._current_force_target_n()
-                tangent = ft._tangential_force_n(force)
-                if abs(pressure) >= target + BACK_SHUN_OVERPRESSURE_MARGIN_N or (
-                    step < steps and tangent >= target
-                ):
-                    print(
-                        f"[Force] {context}: 滑动保护停止 step={step}/{steps} "
-                        f"press={pressure:.2f}N Ft={tangent:.2f}N target={target:.2f}N"
-                    )
-                    return offset, False
                 if pressure <= target + ft.FORCE_TARGET_TOL_N:
                     break
 
                 relief_offset = max(min_offset, offset - BACK_SHUN_PRESSURE_RELIEF_STEP_MM)
                 if relief_step == BACK_SHUN_MAX_PRESSURE_RELIEF_STEPS or relief_offset >= offset:
-                    print(f"[Force] {context}: 原位减压后仍偏高 {pressure:.2f}N，结束滑动")
-                    return offset, False
+                    if recontacted:
+                        print(f"[Force] {context}: 重新贴合后压力再次偏高，结束滑动")
+                        return offset, False
+                    recontacted = True
+                    release_offset, released = self._release_shun_contact(
+                        current_frame, offset, f"{context} 原位卸力",
+                    )
+                    if not released:
+                        return release_offset, False
+                    offset, reached = self._recontact_shun_after_release(
+                        current_frame, release_offset, f"{context} 原位重新贴合",
+                    )
+                    if not reached:
+                        return offset, False
+                    break
                 print(f"[Force] {context}: press={pressure:.2f}N，原位减压后复测")
                 if not self._move_force_pose_checked(
                     self._pose_from_frame_offset(current_frame, relief_offset),
@@ -1741,25 +2048,66 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                 ):
                     return offset, False
                 offset = relief_offset
+                relieved = True
 
-            if step == steps:
+            if pressure > target + ft.FORCE_TARGET_TOL_N:
+                # The recovery branch established a new contact. Read it
+                # again before advancing along the surface.
+                previous_pressure = None
+                increment = full_increment / 2.0
+                continue
+            if at_end:
                 return offset, True
 
+            if previous_pressure is not None:
+                rise = pressure_before_relief - previous_pressure
+                if relieved or rise >= 1.0:
+                    increment = max(full_increment / 4.0, increment / 2.0)
+                elif rise <= 0.3:
+                    increment = min(full_increment, increment * 2.0)
+            previous_pressure = pressure
             error = target - pressure
             if abs(error) > ft.FORCE_TARGET_TOL_N:
                 limit = abs(ft.FORCE_HOLD_MAX_STEP_MM)
                 correction = max(-limit, min(limit, ft.FORCE_HOLD_KP_MM_PER_N * error))
                 offset = max(min_offset, min(max_offset, offset + correction))
-            next_frame = ft._interpolate_shun_frame(start, end, (step + 1) / steps)
+            fraction = min(1.0, fraction + increment)
+            next_frame = ft._interpolate_shun_frame(start, end, fraction)
             if not self._move_force_pose_checked(
                 self._pose_from_frame_offset(next_frame, offset), context, ft.MOVE_VEL_SLOW
             ):
                 return offset, False
             current_frame = next_frame
             record_retract_frame(next_frame)
+            step += 1
+
+    def _retry_shun_contact_from_hover(self, frame, frames, context):
+        if not self._retract_to_hover(frame, f"{context} 回悬空位"):
+            raise RuntimeError(f"{context}: 回悬空位失败")
+        # An interpolated subsegment has no detected pixel of its own.
+        if frame.get("shun_interpolated"):
+            print(f"[BackRecheck] {context} 跳过局部补采：插值位置没有独立检测像素")
+            return frame, -float(self.hover_height_mm), False
+        revised = self._resolve_shun_local_back_point(frame, frames)
+        if revised is None:
+            return frame, -float(self.hover_height_mm), False
+        if not self._move_to_hover_for_force(revised, f"{context} 复核后悬空位"):
+            raise RuntimeError(f"{context}: 复核后悬空位未到达")
+        offset, reached = self._approach_to_target_force(revised, f"{context} 重新贴合")
+        return revised, offset, reached
+
+    def _resolve_shun_local_back_point(self, frame, frames):
+        revised = self._resolve_local_back_point(frame, frames)
+        if revised is not None and not self._back_frame_reachability_ok(revised):
+            point_no = int(frame["index"]) + 1
+            print(f"[BackRecheck] 顺筋点{point_no} 拒绝修正：修正后的悬空位或贴近包络不可达")
+            return None
+        return revised
 
     def _execute_shun_jin(self, frames=None, start_index=0, control=None):
         print("顺筋动作...")
+        self._shun_skipped_points = []
+        self._shun_safety_abort = False
         frames = list(frames) if frames is not None else list(self.massage_frames)
         if not frames:
             print("    警告：顺筋没有可用点")
@@ -1771,6 +2119,11 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
 
         if ft.LASTTIME_ROS2_FORCE:
             last_hover_pose = None
+            checked_back = (
+                getattr(self, "massage_target", None) == "back"
+                and bool(getattr(self, "last_trajectory_path", None))
+            )
+            recheck_back = checked_back and self._back_visual_recheck_enabled()
 
             def record_retract_frame(frame):
                 nonlocal last_hover_pose
@@ -1778,6 +2131,8 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
 
             found_start_index = None
             offset = -float(self.hover_height_mm)
+            skipped_points = []
+            self._shun_skipped_points = skipped_points
 
             for candidate_index in range(start_index, len(frames)):
                 start_frame = frames[candidate_index]
@@ -1794,24 +2149,47 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                 )
                 last_hover_pose = self._pose_from_frame_offset(start_frame, -self.hover_height_mm)
                 try:
+                    if checked_back and candidate_index > start_index and not self._move_to_start_frame(
+                        frames, candidate_index, f"顺筋寻找下一起点 点{point_no}", ft.MOVE_VEL_SLOW,
+                    ):
+                        return False
                     if not self._move_to_hover_for_force(start_frame, f"顺筋悬空起点 点{point_no}"):
                         print(f"    警告：顺筋起点 点{point_no} 悬空位失败")
                         if not ft.FT_CONTINUE_ON_POINT_ERROR:
                             return False
+                        skipped_points.append(point_no)
                         continue
+                    if recheck_back and start_frame.get("back_local_recheck"):
+                        revised = self._resolve_shun_local_back_point(start_frame, frames)
+                        if revised is None:
+                            skipped_points.append(point_no)
+                            print(f"[BackRecheck] 顺筋点{point_no}局部位姿未确认，跳过")
+                            if not ft.FT_CONTINUE_ON_POINT_ERROR:
+                                return False
+                            continue
+                        if not self._move_to_hover_for_force(revised, f"顺筋复核后悬空位 点{point_no}"):
+                            return False
+                        frames[candidate_index] = start_frame = revised
                     offset, reached = self._approach_to_target_force(
                         start_frame,
                         f"顺筋起点 点{point_no}",
                     )
+                    if not reached and recheck_back:
+                        start_frame, offset, reached = self._retry_shun_contact_from_hover(
+                            start_frame, frames, f"顺筋起点 点{point_no}",
+                        )
+                        frames[candidate_index] = start_frame
                     if reached:
                         found_start_index = candidate_index
                         break
                     print(f"    警告：顺筋起点 点{point_no} 未达到目标力，尝试下一个候选点")
                     if not self._retract_to_hover(start_frame, f"顺筋起点失败回悬空位 点{point_no}"):
                         print(f"    警告：顺筋起点 点{point_no} 回悬空位失败")
+                        return False
+                    skipped_points.append(point_no)
                     if not ft.FT_CONTINUE_ON_POINT_ERROR:
                         return False
-                except MassageExecutionInterrupted:
+                except (MassageExecutionInterrupted, BackTrajectoryMoved):
                     raise
                 except Exception as exc:
                     print(f"    警告：顺筋起点 点{point_no} 力控失败 ({exc})")
@@ -1819,14 +2197,12 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
 
             if found_start_index is None:
                 print("    警告：顺筋没有找到可贴近的起点")
-                return ft.FT_CONTINUE_ON_POINT_ERROR
+                return False
 
-            ok = True
+            ok = not skipped_points
             moved_count = 0
-            skipped_points = []
             safety_abort = False
             previous_contact_frame = None
-            consecutive_tangent_releases = 0
             try:
                 for i in range(found_start_index, len(frames)):
                     frame = frames[i]
@@ -1844,6 +2220,37 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                     )
                     self.update_preview_status("顺筋", frame.get("index", point_no - 1))
                     print(f"  移动到点{point_no}...")
+                    needs_local_recheck = recheck_back and frame.get("back_local_recheck")
+                    if checked_back and i > found_start_index and (
+                        needs_local_recheck or previous_contact_frame is None
+                    ):
+                        if previous_contact_frame is not None and not self._retract_to_hover(
+                            previous_contact_frame, f"顺筋点{point_no} 局部补采前回悬空位",
+                        ):
+                            ok = False
+                            break
+                        previous_contact_frame = None
+                        offset = -float(self.hover_height_mm)
+                        if not self._move_to_start_frame(
+                            frames, i, f"顺筋点{point_no} 高位恢复转场", ft.MOVE_VEL_SLOW,
+                        ) or not self._move_to_hover_for_force(frame, f"顺筋点{point_no} 恢复悬空位"):
+                            ok = False
+                            break
+                        record_retract_frame(frame)
+                        if needs_local_recheck:
+                            revised = self._resolve_shun_local_back_point(frame, frames)
+                            if revised is None:
+                                skipped_points.append(point_no)
+                                ok = False
+                                print(f"[BackRecheck] 顺筋点{point_no}局部位姿未确认，跳过")
+                                if not ft.FT_CONTINUE_ON_POINT_ERROR:
+                                    break
+                                continue
+                            if not self._move_to_hover_for_force(revised, f"顺筋点{point_no} 修正后悬空位"):
+                                ok = False
+                                break
+                            frames[i] = frame = revised
+                            record_retract_frame(frame)
                     motion_frames = ft._subdivide_shun_edge(
                         previous_contact_frame,
                         frame,
@@ -1851,7 +2258,6 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                     )
                     motion_failed = False
                     recontact_failed = False
-                    point_tangent_release = False
                     segment_start_frame = previous_contact_frame
                     for substep_index, motion_frame in enumerate(motion_frames):
                         substep_no = substep_index + 1
@@ -1893,39 +2299,21 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                                 motion_failed = True
                                 break
                             segment_start_frame = motion_frame
-                            tangent_n, tangent_release = self._check_shun_tangential_force(
-                                f"顺筋切向力检查 点{point_no} 子段{substep_no}/{substep_count}"
-                            )
+                            if self.force_controller is not None:
+                                data = self.force_controller.check_limits(move_context)
+                                tangent_n = ft._tangential_force_n(data)
                         finally:
                             self._finish_shun_segment_trace(move_ok, tangent_n)
-                        if tangent_release:
-                            consecutive_tangent_releases += 1
-                            point_tangent_release = True
                         has_more_contact_motion = substep_no < substep_count or has_next_frame
-                        segment_release = (
+                        if (
                             previous_contact_frame is not None
                             and has_more_contact_motion
                             and ft.FORCE_SHUN_SEGMENT_LENGTH_MM > 0.0
                             and ft.FORCE_SHUN_RELEASE_LIFT_MM > 0.0
-                        )
-                        if tangent_release and not has_more_contact_motion:
-                            print(
-                                f"    警告：顺筋末段切向力 {tangent_n:.2f}N 超限，"
-                                "立即结束并返回悬空位"
-                            )
-                            safety_abort = True
-                            motion_failed = True
-                            break
-                        if has_more_contact_motion and (segment_release or tangent_release):
-                            if tangent_release:
-                                reason = f"切向力 {tangent_n:.2f}N 超限"
-                            else:
-                                reason = (
-                                    f"接触子段完成（上限 {ft.FORCE_SHUN_SEGMENT_LENGTH_MM:.1f}mm）"
-                                )
+                        ):
                             print(
                                 f"  顺筋点{point_no} 子段{substep_no}/{substep_count}"
-                                f"触发卸力：{reason}"
+                                f"完成，分段卸力（子段上限 {ft.FORCE_SHUN_SEGMENT_LENGTH_MM:.1f}mm）"
                             )
                             self._set_agent_control_context(
                                 "shun_jin",
@@ -1961,19 +2349,18 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                                 safe_to_pause=True,
                                 extra={"current_step_index": substep_index},
                             )
-                            if tangent_release and consecutive_tangent_releases >= 2:
-                                print(
-                                    f"    警告：顺筋连续 {consecutive_tangent_releases} 次切向力超限，"
-                                    "已卸力并停止后续顺筋，请检查接触路径"
-                                )
-                                safety_abort = True
-                                motion_failed = True
-                                break
                             offset, reached = self._recontact_shun_after_release(
                                 motion_frame,
                                 release_offset,
                                 f"顺筋下一段起点 点{point_no} 子段{substep_no}/{substep_count}",
                             )
+                            if not reached and recheck_back:
+                                motion_frame, offset, reached = self._retry_shun_contact_from_hover(
+                                    motion_frame, frames, f"顺筋点{point_no} 子段{substep_no}/{substep_count}",
+                                )
+                                record_retract_frame(motion_frame)
+                                if reached and substep_no == substep_count:
+                                    frames[i] = frame = motion_frame
                             if not reached:
                                 print(
                                     f"    警告：顺筋点{point_no} 子段{substep_no}/{substep_count}"
@@ -2003,6 +2390,9 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                                     f"    警告：顺筋点{point_no}重新贴合失败后回悬空位失败，"
                                     "停止后续顺筋"
                                 )
+                                safety_abort = True
+                                break
+                            if checked_back and not self._wait_force_released(f"顺筋点{point_no} 恢复前卸力检查"):
                                 safety_abort = True
                                 break
                             previous_contact_frame = None
@@ -2055,6 +2445,12 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                             f"顺筋贴近补偿 点{point_no}",
                             start_offset_mm=offset,
                         )
+                        if not reached and recheck_back:
+                            frame, offset, reached = self._retry_shun_contact_from_hover(
+                                frame, frames, f"顺筋点{point_no} 贴近补偿",
+                            )
+                            frames[i] = frame
+                            record_retract_frame(frame)
                         if not reached:
                             skipped_points.append(point_no)
                             ok = False
@@ -2069,6 +2465,9 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                                 )
                             )
                             if not recovered:
+                                safety_abort = True
+                                break
+                            if checked_back and not self._wait_force_released(f"顺筋点{point_no} 恢复前卸力检查"):
                                 safety_abort = True
                                 break
                             previous_contact_frame = None
@@ -2104,8 +2503,6 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                         print(f"    警告：顺筋点{point_no}保压失败，跳过该点继续")
                         continue
                     moved_count += 1
-                    if not point_tangent_release:
-                        consecutive_tangent_releases = 0
                     previous_contact_frame = frame
                     next_index = i + 1
                     request = self._control_checkpoint(
@@ -2140,7 +2537,7 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                 if moved_count <= 0:
                     print("    警告：顺筋没有完成任何候选点")
                     ok = False
-            except MassageExecutionInterrupted:
+            except (MassageExecutionInterrupted, BackTrajectoryMoved):
                 raise
             except Exception as exc:
                 print(f"    警告：顺筋力控失败 ({exc})")
@@ -2154,6 +2551,7 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                             else:
                                 ok = False
                 finally:
+                    self._shun_safety_abort = safety_abort
                     self._flush_shun_segment_traces()
             return ok
 
@@ -2235,7 +2633,7 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
         return pose
 
     def _roufa_sync_contact_offset(self, frame, reported_offset_mm, config, context):
-        """Anchor the first ellipse to measured TCP feedback after force approach."""
+        """Check motion progress against measured TCP feedback."""
         actual_pose = self.robot.get_controller_tcp_pose()
         if (
             actual_pose is None or len(actual_pose) < 6
@@ -2263,28 +2661,10 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
         ):
             raise RuntimeError(
                 f"{context}: 贴近后位姿与报告不一致 "
-                f"(法向偏差={offset_error_mm:.1f}mm, 横向偏差={lateral_error_mm:.1f}mm)"
+                f"(指令偏移={float(reported_offset_mm):+.1f}mm, 实测偏移={measured_offset_mm:+.1f}mm, "
+                f"法向偏差={offset_error_mm:.1f}mm, 横向偏差={lateral_error_mm:.1f}mm)"
             )
         return measured_offset_mm
-
-    def _check_roufa_tangential_force(self, context, config):
-        """Apply rubbing-specific lateral-force limits after the global hard checks."""
-        if self.force_controller is None:
-            return 0.0, False
-        data = self.force_controller.check_limits(context)
-        tangent_n = math.hypot(float(data[0]), float(data[1]))
-        if config.tangent_release_n > 0.0 and tangent_n >= config.tangent_release_n:
-            print(
-                f"[Force] {context}: 揉法切向力达到停止阈值 "
-                f"Ft={tangent_n:.2f}N >= {config.tangent_release_n:.2f}N"
-            )
-            return tangent_n, True
-        if config.tangent_warn_n > 0.0 and tangent_n >= config.tangent_warn_n:
-            print(
-                f"[Force] {context}: 揉法切向力预警 "
-                f"Ft={tangent_n:.2f}N >= {config.tangent_warn_n:.2f}N"
-            )
-        return tangent_n, False
 
     def _run_roufa_continuous_circle(self, frame, offset, config, context, circle_count=1):
         """Run consecutive ellipses with force correction inside the servo loop."""
@@ -2298,10 +2678,12 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
         normal_axis /= normal_norm
         long_axis /= long_norm
         max_offset = max(float(self.force_approach_max_offset_mm), float(ft.FORCE_CONTACT_OFFSET_MM))
-        tangent_limit = (
-            config.tangent_release_n if config.tangent_release_n > 0.0
-            else min(40.0, float(self.force_controller.tangential_force_limit))
-        )
+        trace_options = {}
+        control = getattr(self, "_agent_control", None)
+        if getattr(control, "execution_id", None) and getattr(control, "state_path", None):
+            trace_options["trace_sink"] = lambda code, payload: self._write_roufa_trace(
+                control, code, payload, context,
+            )
         result = self.force_controller.continuous_roufa(
             long_axis.tolist(),
             normal_axis.tolist(),
@@ -2310,15 +2692,11 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
             config.circle_duration_s,
             min(0.0, max(-5.0, -float(self.hover_height_mm) - float(offset))),
             max(0.0, min(5.0, max_offset - float(offset))),
-            tangent_limit,
             context,
             circle_count=circle_count,
+            **trace_options,
         )
-        _tangent_n, release = self._check_roufa_tangential_force(
-            f"{context} 结束检查", config
-        )
-        if release:
-            raise RuntimeError(f"{context}: 切向力达到揉法停止阈值")
+        self.force_controller.check_limits(f"{context} 结束检查")
         expected_offset = float(offset) + float(result["normal_correction_mm"])
         measured_offset = self._roufa_sync_contact_offset(
             frame, expected_offset, config, context
@@ -2331,6 +2709,41 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
             f"Fz={data[2]:.2f}N"
         )
         return measured_offset
+
+    def _write_roufa_trace(self, control, code, payload, context):
+        if payload is None:
+            print(f"[RouFaTrace] {context}: 控制器未返回采样")
+            return
+        try:
+            truncated, *rows = payload.split(";")
+            samples = []
+            for row in rows:
+                elapsed, phase, sample_code, _limit, *values = row.split(",")
+                if len(values) not in (6, 13):
+                    raise ValueError("控制器采样格式错误")
+                sample = {
+                    "elapsed_s": float(elapsed), "phase": ("entry", "rotation", "exit")[int(phase)],
+                    "code": int(sample_code),
+                    "force": [value if math.isfinite(value) else None for value in map(float, values[:6])],
+                }
+                if len(values) == 13:
+                    progress, *pose = map(float, values[6:])
+                    if all(math.isfinite(value) for value in (progress, *pose)):
+                        sample["circle_progress"] = progress
+                        sample["actual_tcp_pose"] = pose
+                samples.append(sample)
+            safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in control.execution_id)
+            path = Path(control.state_path).parent / "diagnostics" / f"{safe_id}-roufa.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            record = {
+                "context": context, "point_index": self._agent_control_point_index,
+                "target_n": self._current_force_target_n(), "code": code,
+                "truncated": truncated == "1", "samples": samples,
+            }
+            with path.open("a", encoding="utf-8") as output:
+                output.write(json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
+        except (OSError, TypeError, ValueError, IndexError) as exc:
+            print(f"[RouFaTrace] {context}: 诊断记录写入失败 ({exc})")
 
     def execute_rou_fa(
         self,
@@ -2354,11 +2767,14 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
         start_index = min(max(0, int(start_index or 0)), len(frames) - 1)
         start_repeat_index = max(0, min(config.circles_per_point - 1, int(start_repeat_index or 0)))
         self._roufa_skipped_points = []
+        recheck_back = self._back_visual_recheck_enabled()
 
-        for point_index in range(start_index, len(frames)):
+        point_index = start_index
+        retrying_contact = False
+        while point_index < len(frames):
             frame = frames[point_index]
             point_no = int(frame.get("index", point_index)) + 1
-            if point_index > start_index:
+            if point_index > start_index and not retrying_contact:
                 previous_frame = frames[point_index - 1]
                 clearance_offset = -float(self.hover_height_mm) - config.transit_clearance_mm
                 previous_high_pose = self._pose_from_frame_offset(
@@ -2387,13 +2803,15 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                         require_unloaded=True,
                     ):
                         return False
-            circle_start = start_repeat_index if point_index == start_index else 0
+            circle_start = start_repeat_index if point_index == start_index or retrying_contact else 0
             step_start = 0
 
             offset = -float(self.hover_height_mm)
             point_ok = True
             contact_unreached = False
+            local_unverified = False
             retracted = False
+            stop_unconfirmed = False
             next_circle = circle_start
             next_step = step_start
             try:
@@ -2405,18 +2823,42 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                     config,
                 ):
                     point_ok = False
-                else:
+                elif recheck_back and (retrying_contact or frame.get("back_local_recheck")):
+                    revised = self._resolve_local_back_point(frame, frames)
+                    if revised is None:
+                        point_ok = False
+                        local_unverified = True
+                    elif revised is not frame:
+                        candidate_frames = frames.copy()
+                        candidate_frames[point_index] = revised
+                        if not self._validate_roufa_reachability(candidate_frames, config, record_failure=False):
+                            print(f"[BackRecheck] 揉法点{point_no} 拒绝修正：修正后轨迹预检未通过，见 RouFaReach")
+                            point_ok = False
+                            local_unverified = True
+                        elif not self._move_to_roufa_hover_for_force(
+                            revised, f"揉法修正后悬空位 点{point_no}", config,
+                        ):
+                            point_ok = False
+                        else:
+                            frame = revised
+                            frames[point_index] = revised
+
+                if point_ok:
                     offset, reached = self._approach_to_target_force(
                         frame,
                         f"揉法贴近中心 点{point_no}",
                     )
+                    measured_offset = self._roufa_sync_contact_offset(
+                        frame, offset, config, f"揉法贴近中心 点{point_no}"
+                    )
                     if not reached:
+                        print(
+                            f"[RouFa] 点{point_no}贴近未建立目标力 "
+                            f"指令偏移={offset:+.1f}mm, 实测偏移={measured_offset:+.1f}mm"
+                        )
                         point_ok = False
                         contact_unreached = True
-                    else:
-                        offset = self._roufa_sync_contact_offset(
-                            frame, offset, config, f"揉法贴近中心 点{point_no}"
-                        )
+                    offset = measured_offset
 
                 # Standard two-circle rubbing fits in one block. Longer settings
                 # retain intermediate control checkpoints.
@@ -2459,7 +2901,12 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                     next_step = 0
             except MassageExecutionInterrupted:
                 raise
+            except ft.RouFaContactLost as exc:
+                print(f"[RouFa] 点{point_no}接触丢失：{exc}")
+                contact_unreached = True
+                point_ok = False
             except Exception as exc:
+                stop_unconfirmed = isinstance(exc, ft.RouFaStopUnconfirmed)
                 print(f"    警告：揉法点{point_no}力控失败 ({exc})")
                 if isinstance(getattr(self, "last_action_report", None), dict):
                     self.last_action_report.update(
@@ -2475,13 +2922,13 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                 if completed_point:
                     next_circle = 0
                     next_step = 0
-                retracted = self._retract_to_hover(
+                retracted = not stop_unconfirmed and self._retract_to_hover(
                     frame,
                     f"揉法结束回悬空位 点{point_no}",
                     roufa_config=config,
-                    next_stage="rou_fa" if next_point < len(frames) else "completed",
-                    next_action="move_to_hover" if next_point < len(frames) else "completed",
-                    next_point_index=next_point if next_point < len(frames) else 0,
+                    next_stage="rou_fa" if next_point < len(frames) or not point_ok else "completed",
+                    next_action="move_to_hover" if next_point < len(frames) or not point_ok else "completed",
+                    next_point_index=point_index if not point_ok else (next_point if next_point < len(frames) else 0),
                     next_repeat_index=next_circle,
                     next_step_index=next_step,
                 )
@@ -2489,15 +2936,25 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                     point_ok = False
 
             if not point_ok:
-                if contact_unreached and retracted and ft.FT_CONTINUE_ON_POINT_ERROR:
+                if (contact_unreached and retracted and not retrying_contact
+                        and getattr(self, "last_trajectory_path", None)):
+                    retrying_contact = True
+                    start_repeat_index = next_circle
+                    retry_message = "局部补采后" if recheck_back else "按锁定点位"
+                    print(f"[RouFa] 点{point_no}已卸力，{retry_message}重新贴合并重试一次")
+                    continue
+                if (contact_unreached or local_unverified) and retracted and ft.FT_CONTINUE_ON_POINT_ERROR:
                     self._roufa_skipped_points.append(point_no)
                     print(
-                        f"[RouFa] 点{point_no}到法向偏移{offset:+.1f}mm仍未达到"
-                        f"{self._current_force_target_n():.1f}N，已回悬空位并跳过"
+                        f"[RouFa] 点{point_no}局部位姿或接触未确认，已回悬空位并跳过"
                     )
                     start_repeat_index = 0
                     start_step_index = 0
+                    retrying_contact = False
+                    point_index += 1
                     continue
+                if recheck_back and retracted and getattr(self, "last_trajectory_path", None):
+                    self._report_back_contact_recheck(frames)
                 # Contact anomalies and pause/stop requests never skip to another point.
                 if isinstance(getattr(self, "last_action_report", None), dict):
                     self.last_action_report.update(roufa_ok=False, success=False)
@@ -2509,15 +2966,17 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
 
             start_repeat_index = 0
             start_step_index = 0
+            retrying_contact = False
+            point_index += 1
         return True
 
-    def _validate_roufa_reachability(self, frames, config):
+    def _validate_roufa_reachability(self, frames, config, *, record_failure=True):
         """Reject the entire rubbing action if any local ellipse pose is unreachable."""
         from massage_methods.roufa import ellipse_offsets
 
         def reject(message):
             print(f"[RouFaReach] {message}")
-            if isinstance(self.last_action_report, dict):
+            if record_failure and isinstance(self.last_action_report, dict):
                 self.last_action_report.update(status="error", error=message)
             return False
 
@@ -2545,10 +3004,12 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                         np.asarray(frame["point_mm"], dtype=np.float64)
                         - np.asarray(frames[fallback_index - 1]["point_mm"], dtype=np.float64)
                     ))
-                    if not math.isfinite(point_gap_mm) or point_gap_mm > 80.0:
+                    if not math.isfinite(point_gap_mm):
+                        return reject(f"揉法点{point_no}与前一可执行点的距离无效，拒绝执行")
+                    if point_gap_mm > config.back_point_gap_limit_mm:
                         return reject(
                             f"揉法点{point_no}与前一可执行点相距 {point_gap_mm:.1f}mm，"
-                            "超过 80mm，拒绝跨越缺失点"
+                            f"超过 {config.back_point_gap_limit_mm:g}mm，拒绝跨越缺失点"
                         )
                 previous_pose = self._pose_from_frame_offset(
                     frames[fallback_index - 1],
@@ -2562,16 +3023,6 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                     return reject(f"揉法点{point_no}{exc}，拒绝执行")
                 if len(transit_targets) > 1:
                     print(f"[RouFaReach] 点{point_no}高位转场拆为 {len(transit_targets)} 段")
-                ik_config = int(
-                    (getattr(self, "back_posture_seed", None) or {}).get(
-                        "ik_config", getattr(self.robot, "default_ik_config", -1)
-                    )
-                )
-                ret, previous_joints = self.robot.inverse_kin_joints_deg(
-                    previous_pose, config=ik_config
-                )
-                if ret != 0 or previous_joints is None or len(previous_joints) != 6:
-                    return reject(f"揉法点{point_no}高位转场起点关节逆解失败，拒绝执行")
                 route_waypoints = []
                 leg_start = previous_pose
                 for leg_target in transit_targets:
@@ -2579,33 +3030,12 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                         leg_start, leg_target, config, high_transit=True
                     ))
                     leg_start = route_waypoints[-1]
-                if getattr(self, "massage_target", None) == "back":
-                    for segment_index, waypoint in enumerate(route_waypoints, start=1):
-                        clearance_mm = self._roufa_tip_clearance_mm(waypoint, frames)
-                        if clearance_mm < float(self.hover_height_mm):
-                            return reject(
-                                f"揉法点{point_no}高位转场第{segment_index}段按摩头"
-                                f"距背部轨迹仅 {clearance_mm:.1f}mm，"
-                                f"低于 {self.hover_height_mm:.1f}mm 悬空要求，拒绝执行"
-                            )
-                for segment_index, waypoint in enumerate(route_waypoints, start=1):
-                    ret, joints = self.robot.inverse_kin_joints_deg(
-                        waypoint, config=ik_config
+                try:
+                    self._check_roufa_transit_route(
+                        previous_pose, route_waypoints, frames, config, f"揉法点{point_no}高位转场",
                     )
-                    if ret != 0 or joints is None or len(joints) != 6:
-                        return reject(
-                            f"揉法点{point_no}高位转场第{segment_index}段不可达，拒绝执行"
-                        )
-                    joint_step_deg = max(
-                        abs(float(after) - float(before))
-                        for before, after in zip(previous_joints, joints)
-                    )
-                    if not math.isfinite(joint_step_deg) or joint_step_deg > config.transit_joint_step_deg:
-                        return reject(
-                            f"揉法点{point_no}高位转场第{segment_index}段关节跳变 "
-                            f"{joint_step_deg:.1f}° 超过 {config.transit_joint_step_deg:.1f}°，拒绝执行"
-                        )
-                    previous_joints = joints
+                except ValueError as exc:
+                    return reject(str(exc))
             for long_offset_mm, short_offset_mm in probes:
                 pose = self._roufa_pose_from_frame(
                     frame,
@@ -2631,12 +3061,14 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
         start_action=None,
         start_repeat_index=0,
         start_step_index=0,
+        dummy_limit_directory=None,
     ):
         actions = normalize_massage_actions(actions)
         use_current_frames = frames is None
         frames = list(frames) if frames is not None else list(self.massage_frames)
         if not frames:
             raise RuntimeError("没有可执行按摩轨迹，请先完成经络检测/轨迹锁定")
+        back_recheck_reference = frames
 
         print("\n开始执行按摩动作接口...")
         print(f"动作列表: {', '.join(actions)}")
@@ -2674,6 +3106,16 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
         start_point_index = max(0, int(start_point_index or 0))
         start_repeat_index = max(0, int(start_repeat_index or 0))
         start_step_index = max(0, int(start_step_index or 0))
+        transit_preview = os.environ.get("FT_SESSION_TRANSIT_PREVIEW") == "1"
+        if transit_preview and (
+            self.massage_target != "back"
+            or actions != ["shun_jin"]
+            or start_point_index != 0
+            or start_action
+            or start_repeat_index
+            or start_step_index
+        ):
+            raise RuntimeError("转场演示只允许从首点开始的背部顺筋任务")
         previous_agent_control = self._agent_control
         previous_agent_stage = self._agent_control_stage
         previous_agent_action = self._agent_control_action
@@ -2694,7 +3136,7 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
         self._agent_run_shun = bool(run_shun)
         self._agent_point_count = len(frames)
         resume_from_local_hover = bool(
-            start_action
+            (start_action and start_action != "prepare")
             or start_repeat_index > 0
             or start_step_index > 0
             or (start_stage == "shun_jin" and start_point_index > 0)
@@ -2789,13 +3231,85 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                 elif not self._move_to_initial_safe_pose(safe_pose, should_move_to_safe):
                     return False
 
+            recheck_back = self._back_visual_recheck_enabled()
+            locked_back_action = (
+                use_current_frames and getattr(self, "last_trajectory_path", None)
+                and self.massage_target == "back" and (run_shun or run_roufa or dummy_limit_directory is not None)
+                and not transit_preview
+            )
+            if locked_back_action and not recheck_back:
+                print("[BackRecheck] 试用锁定轨迹，跳过悬空视觉复核")
+            if locked_back_action and recheck_back:
+                self.update_preview_status("正在悬空复核背部点位")
+                redetected_path = None
+                try:
+                    refreshed, shift, residual, normal_change = self._recapture_back_contact_frames(
+                        frames, allow_isolated=not resume_from_local_hover and (
+                            not point_actions or dummy_limit_directory is not None
+                        ),
+                    )
+                except (RuntimeError, ValueError, OSError, KeyError) as exc:
+                    if (
+                        resume_from_local_hover or start_point_index != 0
+                        or actions not in (["shun_jin"], ["rou_fa"])
+                        or getattr(self, "force_trial_recorder", None) is not None
+                    ):
+                        raise RuntimeError(f"背部悬空复核失败，保持悬空，请重新检测：{exc}") from exc
+                    message = "开场复核失败，保持悬空，正在自动重检膀胱经"
+                    print(f"[BackRecheck] {message}：{exc}")
+
+                    def redetection_checkpoint(message):
+                        self.update_preview_status(message)
+                        self._control_checkpoint(
+                            control, stage=start_stage, current_action="prepare",
+                            current_point_index=0, message=message,
+                        )
+
+                    try:
+                        (refreshed, shift, residual, normal_change), redetected_path = (
+                            self._redetect_back_contact_frames(redetection_checkpoint)
+                        )
+                    except MassageExecutionInterrupted:
+                        raise
+                    except (RuntimeError, ValueError, OSError, KeyError) as retry_exc:
+                        raise RuntimeError(
+                            f"膀胱经自动重检未通过，保持悬空，请重新检测：{retry_exc}"
+                        ) from retry_exc
+                    self.last_trajectory_path = redetected_path
+                    print(f"[BackRecheck] 自动重检及复核通过，新轨迹：{redetected_path}")
+
+                if resume_from_local_hover:
+                    # The local resume path is still aligned to the old hover pose.
+                    movement = max(
+                        np.linalg.norm(np.asarray(new["point_mm"]) - np.asarray(old["point_mm"]))
+                        for old, new in zip(frames, refreshed)
+                    )
+                    if movement > 2.0 or normal_change > 3.0:
+                        raise RuntimeError("恢复点已偏移，请重新检测后从安全高度开始")
+                else:
+                    self.massage_frames = refreshed
+                    self.massage_points_mm = [frame["point_mm"] for frame in refreshed]
+                    self.massage_pixels = [frame["pixel"] for frame in refreshed if "pixel" in frame]
+                    back_recheck_reference = refreshed
+                pending = [int(frame["index"]) + 1 for frame in refreshed if frame.get("back_local_recheck")]
+                print(f"[BackRecheck] 整体移动={shift:.1f}mm，局部偏差={residual:.1f}mm，法向={normal_change:.1f}°，待局部补采={pending}")
+                message = "自动重检通过，准备检查轨迹可达性" if redetected_path else "背部悬空复核完成"
+                if redetected_path:
+                    self.update_preview_status(message)
+                self._control_checkpoint(
+                    control, stage=start_stage, current_action="prepare",
+                    current_point_index=start_point_index, next_stage=start_stage,
+                    next_point_index=start_point_index, message=message,
+                    extra={"trajectory_path": str(redetected_path)} if redetected_path else None,
+                )
+
             if not self._activate_back_posture_seed():
                 return False
             if not self._adjust_leg_frames_for_reachability():
                 return False
-            if not self._adjust_back_frames_for_reachability():
+            if dummy_limit_directory is None and not self._adjust_back_frames_for_reachability():
                 return False
-            if run_roufa and use_current_frames:
+            if (run_roufa or run_shun) and use_current_frames:
                 point_failures.extend(
                     (point, "预检不可达")
                     for point in getattr(self, "_back_preflight_skipped_points", [])
@@ -2811,6 +3325,9 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
 
             if run_roufa and not self._validate_roufa_reachability(frames, roufa_config):
                 return False
+
+            if dummy_limit_directory is not None:
+                return self._run_dummy_limit_pilot(frames, control, dummy_limit_directory)
 
             if ft.LASTTIME_ROS2_FORCE:
                 if not resume_from_local_hover or run_roufa:
@@ -2854,15 +3371,51 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                     print("确认暂停悬空位失败，停止继续，避免安全高度抬升转场")
                     return False
             else:
+                entry_vel = (
+                    roufa_config.motion_speed_percent
+                    if run_roufa and start_stage == "rou_fa"
+                    else ft.TRANSIT_MOVE_VEL_FAST
+                )
+                entry_plan = None
+                if transit_preview:
+                    entry_origin = self.robot.get_actual_tcp_pose()
+                    entry_plan = self._back_start_entry_plan(frames, target_index=first_index, current_pose=entry_origin)
+                    if not entry_plan or entry_plan.get("entry_index") is None:
+                        self.last_action_report.update(status="error", error="转场演示首点路径不可达")
+                        return False
+                    stages = entry_plan["stages"]
+                    previous_poses = [entry_origin, *(pose for _, pose in stages[:-1])]
+                    return_stages = list(reversed(list(zip(stages, previous_poses))))
                 if not self._move_to_start_frame(
                     frames,
                     first_index,
                     "移动到起始位置",
-                    roufa_config.motion_speed_percent
-                    if run_roufa and start_stage == "rou_fa"
-                    else ft.TRANSIT_MOVE_VEL_FAST,
+                    entry_vel,
+                    high_transit_vel=entry_vel * ft.SESSION_HIGH_TRANSIT_SPEED_SCALE,
+                    back_entry_plan=entry_plan,
                 ):
                     return False
+
+            if transit_preview:
+                print("转场演示：已到首点悬空位，停留 2 秒后返回")
+                self.update_preview_status("首点悬空位，准备返回")
+                time.sleep(2.0)
+                self._control_checkpoint(
+                    control,
+                    stage=start_stage,
+                    current_action="transit_preview_return",
+                    current_point_index=0,
+                    message="首点悬空位已到达，准备返回",
+                )
+                for (entry_label, _), return_pose in return_stages:
+                    return_vel = entry_vel
+                    if entry_label.startswith("高位进入点"):
+                        return_vel *= ft.SESSION_HIGH_TRANSIT_SPEED_SCALE
+                    if not self._move_pose_segmented(return_pose, f"转场演示沿进场路径返回 {entry_label}", vel=return_vel):
+                        self.last_action_report.update(status="error", error="转场演示回撤失败")
+                        return False
+                self.last_action_report.update(status="completed", success=True, transit_preview=True)
+                return True
 
             if point_actions and start_stage == "point_actions" and start_point_index < len(frames):
                 print("\n执行点位动作...")
@@ -3036,7 +3589,7 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                 )
                 if not roufa_completed:
                     roufa_ok = False
-                    print("    警告：揉法已回当前点悬空位并停止，不继续后续动作")
+                    print("    警告：揉法已停止，后续动作取消")
                     return False
                 roufa_skipped = list(getattr(self, "_roufa_skipped_points", []))
                 point_failures.extend((point, "揉法接触不足") for point in roufa_skipped)
@@ -3110,6 +3663,10 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
                     start_index=shun_start_index,
                     control=control,
                 )
+                point_failures.extend(
+                    (point, "顺筋局部位姿或接触未确认")
+                    for point in getattr(self, "_shun_skipped_points", [])
+                )
                 if not shun_ok:
                     print("    警告：顺筋阶段未完全成功，继续返回安全位置")
                     if not ft.FT_CONTINUE_ON_POINT_ERROR:
@@ -3117,14 +3674,19 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
 
             print("\n返回安全位置...")
             self.update_preview_status("返回安全位置")
+            return_vel = roufa_config.motion_speed_percent if run_roufa else ft.TRANSIT_MOVE_VEL_FAST
             if not self._move_to_work_pose(
                 safe_pose,
                 "返回安全位置",
-                roufa_config.motion_speed_percent if run_roufa else ft.TRANSIT_MOVE_VEL_FAST,
+                return_vel,
+                high_transit_vel=return_vel * ft.SESSION_HIGH_TRANSIT_SPEED_SCALE,
             ):
                 self.last_action_report.update(status="error", error="按摩结束后返回安全位置失败")
                 return False
 
+            if recheck_back and run_shun and getattr(self, "_shun_safety_abort", False) and not run_roufa:
+                # Compare against the full path, including any IK-skipped points.
+                self._report_back_contact_recheck(back_recheck_reference)
             partial = bool(point_failures) or (run_shun and not shun_ok) or (run_roufa and not roufa_ok)
             success = not partial
             self.last_action_report = {
@@ -3195,6 +3757,191 @@ class AgentFTMassageDemo(ft.LastTimeRos2Demo):
             self._agent_run_shun = previous_agent_run_shun
             self._agent_point_count = previous_agent_point_count
             self.close_force_controller()
+
+    def _run_dummy_limit_pilot(self, frames, control, directory):
+        import runpy
+
+        bench = runpy.run_path(str(Path(__file__).resolve().parents[2] / "zxq" / "独立限力台架.py"))
+        pilot = (directory / "试次.json").is_file()
+        manifest = bench["read_json"](directory / ("试次.json" if pilot else "试批.json"))
+        level_n = manifest["设定限力/N"]
+        trial_numbers = range(manifest["试次"], (1 if pilot else 10) + 1)
+        speed = float(ft.FORCE_CONTINUOUS_NEAR_SPEED_MM_S)
+        hover = float(self.hover_height_mm)
+        hover_tolerance_mm = float(ft.ROS2_MOTION_DONE_POSE_TOL_MM)
+        duration, end_offset, max_travel = bench["dummy_feed_plan"](
+            level_n, ft.FORCE_CONTINUOUS_TIMEOUT_S, speed, hover, hover_tolerance_mm,
+            float(self.force_approach_max_offset_mm),
+        )
+        if end_offset <= 0.0:
+            raise RuntimeError("现有按摩进给速度和时长无法在限力试跑中到达表面")
+        current = self.robot.get_actual_tcp_pose()
+        for index, frame in enumerate(frames):
+            if frame.get("back_local_recheck"):
+                continue
+            goal = self._pose_from_frame_offset(frame, end_offset)
+            if not all(self._pose_ik_ok(self._pose_from_frame_offset(frame, offset))
+                       for offset in np.linspace(-hover, end_offset, 5)):
+                continue
+            plan = self._back_start_entry_plan(frames, target_index=index, current_pose=current)
+            if plan and plan.get("entry_index") is not None:
+                break
+        else:
+            raise RuntimeError("锁定轨迹中没有进场和进给均可达的假人点位")
+        self.init_force_controller()
+        if self.force_controller is None:
+            raise RuntimeError("内置力传感器未就绪")
+        if level_n >= self.force_controller.config.software_force_limit:
+            raise RuntimeError("所选档位超出当前软件力保护可以支持的范围")
+        # This test uses guarded position control. FT_Control is intentionally
+        # off, so verify sensor readiness from a force read at clearance.
+        self._read_force_axis("假人限力试跑传感器检查")
+        checkpoint = dict(stage="point_actions", current_action="dummy_limit_pilot", current_point_index=index)
+        self._control_checkpoint(control, **checkpoint, message="已选一个可达点，移动到悬空位")
+        if not self._move_to_start_frame(
+            frames, index, "限力试跑进入悬空位", ft.TRANSIT_MOVE_VEL_SLOW, back_entry_plan=plan,
+        ):
+            raise RuntimeError("未能到达选定点的悬空位")
+        expected = self._pose_from_frame_offset(frame, -hover)
+        results = []
+        release_error = ""
+        try:
+            for number in trial_numbers:
+                self._control_checkpoint(control, **checkpoint, message=f"{level_n} N 第 {number} 次，检查悬空位")
+                trial_dir = directory if pilot else directory / f"{level_n}N-{number:02}"
+                if not pilot:
+                    trial_dir.mkdir(exist_ok=False)
+                trial_manifest = {
+                    **manifest, "试次": number, "开始时间": datetime.now().astimezone().isoformat(),
+                    "配置": {"trajectory": str(self.last_trajectory_path), "point": int(frame["index"]) + 1,
+                             "end_tcp": goal, "duration_s": duration},
+                }
+                result, start = self._capture_dummy_limit_trial(
+                    bench, trial_dir, trial_manifest, expected, max_travel,
+                )
+                results.append(result)
+                try:
+                    self._control_checkpoint(control, **checkpoint, message=f"{level_n} N 第 {number} 次：{result['判定']}")
+                    if result["判定"] != "通过" or pilot:
+                        break
+                    try:
+                        self._return_to_dummy_limit_hover(
+                            bench, start, goal, duration, level_n, result["峰值力/N"], trial_dir,
+                        )
+                    except (RuntimeError, ValueError, OSError) as exc:
+                        release_error = str(exc)
+                        result["回撤结果"] = "失败"
+                        result["回撤说明"] = release_error
+                        bench["write_json"](trial_dir / "回撤结果.json", {"状态": "失败", "说明": release_error})
+                        break
+                    result["回撤结果"] = "已卸力"
+                    bench["write_json"](trial_dir / "回撤结果.json", {"状态": "已卸力"})
+                finally:
+                    bench["write_report"](trial_dir / "试次报告.csv", [result])
+        finally:
+            if not pilot and results:
+                bench["write_report"](directory / "档位报告.csv", results)
+
+        passed_count = sum(result["判定"] == "通过" for result in results)
+        success = passed_count == len(trial_numbers) and not release_error
+        if pilot:
+            result = results[0]
+            detail = f"（{result['备注']}）" if result.get("备注") else ""
+            message = (
+                f"{level_n} N 假人限力试跑{result['判定']}{detail}。"
+                "机械臂留在试验停止位，恢复按摩前须现场确认卸力并移至安全位。"
+                f"记录：{directory / '试次报告.csv'}"
+            )
+        else:
+            detail = "，已回悬空位"
+            if not success:
+                reason = release_error or results[-1].get("备注") or results[-1]["判定"]
+                detail = f"，{reason}，已停止后续进给"
+            message = f"{level_n} N 假人限力通过 {passed_count}/{len(trial_numbers)} 次{detail}。记录：{directory / '档位报告.csv'}"
+        self.last_action_report.update(
+            status="completed" if success else "error", success=success, point_count=1,
+            dummy_limit_pilot=results[0] if pilot else None, dummy_limit_trials=results,
+            message=message, error=None if success else message,
+        )
+        return success
+
+    def _capture_dummy_limit_trial(self, bench, directory, manifest, expected, max_travel):
+        config = manifest["配置"]
+        actual = None
+        try:
+            actual = self.robot.get_controller_tcp_pose()
+            config["start_tcp"] = actual
+            config["duration_s"] = bench["quintic_motion_duration"](
+                math.dist(actual[:3], config["end_tcp"][:3]), ft.FORCE_CONTINUOUS_NEAR_SPEED_MM_S,
+                bench["FREQUENCY_HZ"], config["duration_s"],
+            )
+            config["tangent_limit_n"] = bench["DUMMY_TANGENT_LIMIT_N"]
+            bench["write_json"](directory / "试次.json", manifest)
+            self._send_dummy_limit_feed(
+                bench["FREQUENCY_HZ"], actual, expected, config["end_tcp"], config["duration_s"], max_travel,
+                float(ft.ROS2_MOTION_DONE_POSE_TOL_MM), manifest["设定限力/N"], config["tangent_limit_n"], directory,
+            )
+        except (RuntimeError, ValueError, OSError) as exc:
+            (directory / "采集异常.txt").write_text(str(exc) + "\n", encoding="utf-8")
+            bench["write_json"](directory / "试次.json", manifest)
+        return bench["assess"](directory), actual
+
+    def _send_dummy_limit_feed(self, frequency, actual, expected, goal, duration, max_travel,
+                               hover_tolerance_mm, level_n, tangent_limit_n, directory):
+        position_error, angle_error = ft._pose_distance(actual, expected)
+        travel = math.dist(actual[:3], goal[:3])
+        pose_check = (
+            f"悬空位置偏差 {position_error:.3f}/{hover_tolerance_mm:.3f} mm，"
+            f"姿态偏差 {angle_error:.3f}/0.100°，进给 {travel:.3f}/{max_travel:.3f} mm，计划 {duration:.3f} s"
+        )
+        print(f"[DummyLimit] {pose_check}")
+        if position_error > hover_tolerance_mm or angle_error > 0.1 or travel > max_travel:
+            raise RuntimeError(f"实机悬空位或实际进给距离与试跑规划不符：{pose_check}")
+        _, force = self._read_force_axis("假人限力试跑悬空检查")
+        if (len(force) < 6 or not all(math.isfinite(value) for value in force)
+                or abs(force[2]) > min(ft.FORCE_ZERO_MAX_ABS_N, ft.FORCE_RELEASE_LIMIT_N)
+                or max(abs(value) for value in force[3:6]) >= ft.FORCE_SOFTWARE_TORQUE_LIMIT_NM):
+            raise RuntimeError("开始进给前检测到残余接触力")
+        command = self.force_controller._cmd(
+            "ServoCartSmooth", *goal, duration, frequency, level_n,
+            tangent_limit_n, ft.FORCE_SOFTWARE_TORQUE_LIMIT_NM,
+        )[:-1] + ",dummy,trial_force)"
+        _, response = self.robot._call(command, timeout_sec=duration + 5.0, raise_on_error=False)
+        (directory / "控制器力时序.txt").write_text(response, encoding="utf-8")
+
+    def _return_to_dummy_limit_hover(self, bench, hover, goal, duration_limit, level_n, sampled_peak, directory):
+        start = self.robot.get_controller_tcp_pose()
+        axis = np.asarray(goal[:3]) - hover[:3]
+        length = np.linalg.norm(axis)
+        axis /= length
+        offset = np.asarray(start[:3]) - hover[:3]
+        axial = float(np.dot(offset, axis))
+        lateral = float(np.linalg.norm(offset - axial * axis))
+        distance, orientation = ft._pose_distance(start, hover)
+        if not (0 < axial <= length and lateral <= ft.ROS2_MOTION_DONE_POSE_TOL_MM
+                and distance <= length and orientation <= 0.1):
+            raise RuntimeError("停稳位置不在已预检的进给路径内，不能自动回撤")
+        frequency = bench["FREQUENCY_HZ"]
+        duration = bench["quintic_motion_duration"](
+            distance, ft.FORCE_CONTINUOUS_NEAR_SPEED_MM_S, frequency, duration_limit,
+        )
+        print(f"[DummyLimit] 按实测 {distance:.3f} mm 平滑回撤，计划 {duration:.3f} s")
+        # Reverse along the just-tested path. The return guard must allow for
+        # force already present at the protection stop, within the usual cap.
+        normal_limit = min(self.force_controller.config.software_force_limit, max(level_n, sampled_peak) + 0.5)
+        command = self.force_controller._cmd(
+            "ServoCartSmooth", *hover, duration, frequency, normal_limit,
+            bench["DUMMY_TANGENT_LIMIT_N"], ft.FORCE_SOFTWARE_TORQUE_LIMIT_NM,
+        )[:-1] + ",dummy,trial_force)"
+        ret, response = self.robot._call(command, timeout_sec=duration + 5.0, raise_on_error=False)
+        (directory / "回撤力时序.txt").write_text(response, encoding="utf-8")
+        if ret != 0:
+            raise RuntimeError(f"受保护回撤失败（控制器返回 {ret}），请现场复位")
+        pos_error, angle_error = ft._pose_distance(self.robot.get_controller_tcp_pose(), hover)
+        if pos_error > ft.ROS2_MOTION_DONE_POSE_TOL_MM or angle_error > 0.1:
+            raise RuntimeError("受保护回撤结束后未到达悬空位")
+        if not self._wait_force_released("假人限力回悬空位卸力"):
+            raise RuntimeError("回悬空位后仍有接触力")
 
 
 class FTMassageAgentInterface:
@@ -3372,6 +4119,31 @@ class FTMassageAgentInterface:
             )
         except Exception as exc:
             return self._error_result("execute_actions", exc, raise_on_error)
+
+    def execute_dummy_limit(self, directory, control=None, raise_on_error=False):
+        operation = "execute_dummy_limit"
+        try:
+            if self.demo.massage_target != "back" or not self.demo.massage_frames:
+                raise RuntimeError("限力试验仅支持已检测的假人背部")
+            if self.demo.robot is None:
+                self.demo.init_robot()
+            self.robot_initialized = True
+            ret, response = self.demo.robot._call("DummyForceTraceVersion()", raise_on_error=False)
+            if ret != 0 or response != "0,5":
+                raise RuntimeError("请加载支持完整贴近范围的假人限力控制服务")
+            ok = self.demo.execute_massage_actions(
+                ["dian_jin"], control=control, dummy_limit_directory=directory,
+            )
+            self.demo.last_action_report["actions"] = ["dummy_limit_pilot"]
+            return self._result(
+                ok,
+                operation,
+                actions=["dummy_limit_pilot"],
+                report=self.demo.last_action_report,
+                trajectory=self.demo.trajectory_summary(),
+            )
+        except Exception as exc:
+            return self._error_result(operation, exc, raise_on_error)
 
     def run_workflow(
         self,

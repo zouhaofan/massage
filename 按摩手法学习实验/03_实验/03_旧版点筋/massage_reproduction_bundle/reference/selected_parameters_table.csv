@@ -1,0 +1,5 @@
+﻿方法,选中参数,验证分数 J ↓,验证RMSE/N,验证中段r,验证F1
+GMR+BPNN-DMP,"{""components"": 3, ""hidden"": 4}",0.417384,1.887,0.540,0.233
+GMR+KMP,"{""components"": 6, ""length_scale"": 0.01, ""lambda"": 0.01}",0.275161,1.678,0.670,0.567
+FSR-DMP（两模块）,"{""components"": 6, ""hidden"": 4, ""ridge"": 0.001}",0.278650,1.549,0.614,0.567
+FSR-KMP（两模块）,"{""components"": 6, ""length_scale"": 0.08, ""lambda"": 0.1, ""derivative_weight"": 0.25, ""ridge"": 0.001}",0.101094,1.148,0.788,0.958

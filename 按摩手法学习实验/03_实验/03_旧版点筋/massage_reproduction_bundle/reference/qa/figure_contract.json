@@ -1,0 +1,25 @@
+{
+  "question": "What waveform does each frozen model output after unified retuning?",
+  "archetype": "single quantitative panel",
+  "backend": "Python/matplotlib",
+  "source": "source_curves.csv",
+  "test_records": [
+    "D04",
+    "D11",
+    "D20"
+  ],
+  "inference": "descriptive registered-shape comparison, no significance claim",
+  "size_mm": [
+    183,
+    107
+  ],
+  "minimum_font_pt": 7,
+  "exports": [
+    "PNG",
+    "PDF",
+    "SVG"
+  ],
+  "uncertainty": "all three individual test curves shown, not a confidence band",
+  "post_plot_smoothing": false,
+  "records_excluded": 0
+}

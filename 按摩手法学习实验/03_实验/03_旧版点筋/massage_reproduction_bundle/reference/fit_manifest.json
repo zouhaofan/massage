@@ -1,0 +1,22 @@
+{
+  "frozen_at": "2026-09-10T17:58:56.588797+00:00",
+  "test_loaded": false,
+  "refit_ids": [
+    "D02",
+    "D03",
+    "D05",
+    "D07",
+    "D08",
+    "D10",
+    "D12",
+    "D13",
+    "D14",
+    "D16",
+    "D17",
+    "D18"
+  ],
+  "template_refit": false,
+  "selected_parameters_sha256": "482a679643ad95a7609a54ec7861c098bbec0c9d6ac333edbd345163d6df2751",
+  "prediction_sha256": "13f005402c288a43bcd87130d7c390fe7bbfa47144427c85ce113ff1a37eabfc",
+  "protocol_sha256": "bfc1f60797e3b60eed82c9beb93d6166858b7c8d4a8f5cdf1430d10fbe539bd9"
+}

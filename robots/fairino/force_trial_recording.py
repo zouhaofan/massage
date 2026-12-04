@@ -15,8 +15,8 @@ FIELDS = (
 TRACE_PHASES = {
     "ServoCartForceApproach": ("approach", "approach"),
     "ServoCartForceFenJin": ("split_entry", "split_sweep"),
-    "ServoCartForceRouFa": ("rubbing_transition", "rubbing_rotation"),
-    "ServoCartSmooth": ("withdrawal", "withdrawal"),
+    "ServoCartForceRouFa": ("rubbing_entry", "rubbing_rotation", "rubbing_exit"),
+    "ServoCartSmooth": ("withdrawal", "unloaded_transit"),
 }
 
 
@@ -65,13 +65,15 @@ class ForceTrialRecorder:
             name = command.partition("(")[0]
             if name not in TRACE_PHASES:
                 return raw_call(command, *args, **kwargs)
-            guarded = name != "ServoCartSmooth" or command.count(",") == 10
+            guarded = name != "ServoCartSmooth" or command.count(",") in {10, 11}
             if not guarded:
                 return raw_call(command, *args, **kwargs)
 
             started = time.monotonic()
+            requested_by_caller = command.endswith(",trial_force)")
+            traced_command = command if requested_by_caller else command[:-1] + ",trial_force)"
             try:
-                ret, response = raw_call(command[:-1] + ",trial_force)", *args, **kwargs)
+                ret, response = raw_call(traced_command, *args, **kwargs)
             except RuntimeError:
                 self.errors.add(f"{name}:controller_call_failed")
                 raise
@@ -88,16 +90,18 @@ class ForceTrialRecorder:
                     self.errors.add(f"{name}:empty_controller_trace")
                 for row in rows:
                     relative, phase, code, limit, *force = row.split(",")
-                    if len(force) != 6 or phase not in {"0", "1"}:
+                    phases = TRACE_PHASES[name]
+                    force_fields = {6, 13} if name == "ServoCartForceRouFa" else {6}
+                    if len(force) not in force_fields or phase not in map(str, range(len(phases))):
                         raise ValueError("unexpected trace sample format")
                     self.sample(
                         demo, started + float(relative), "servo_read",
-                        TRACE_PHASES[name][int(phase)], float(limit),
-                        tuple(map(float, force)), int(code),
+                        phases[int(phase)], float(limit),
+                        tuple(map(float, force[:6])), int(code),
                     )
             except (OSError, ValueError):
                 self.errors.add(f"{name}:unreadable_controller_trace")
-            return ret, base.rstrip(",")
+            return ret, response if requested_by_caller else base.rstrip(",")
 
         demo.robot._call = traced_call
 

@@ -21,6 +21,40 @@ Rectangle {
     property string trialMessage: ""
 
     Dialog {
+        id: dummyLimitDialog
+        anchors.centerIn: parent
+        title: "假人限力测试"
+        modal: true
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        contentItem: ColumnLayout {
+            width: 340
+            CheckBox { id: dummyLimitPilot; text: "单次试跑"; checked: true }
+            RowLayout {
+                Label { text: "限力档位（N）" }
+                ComboBox { id: dummyLimitLevel; model: ["10", "20", "30", "40", "50"] }
+                Label { text: "起始试次"; enabled: !dummyLimitPilot.checked }
+                SpinBox { id: dummyLimitFirst; from: 1; to: 10; editable: true; enabled: !dummyLimitPilot.checked }
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                text: dummyLimitPilot.checked
+                    ? "在一个可达点做一次进给，停稳后由现场操作员复位。"
+                    : "在同一个点依次完成本档试次。每次通过后自动卸力并回悬空位，发生异常时停止。"
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                text: "点击确定前，请确认假人固定、运动区域清空、实体急停可用。"
+            }
+        }
+        onAccepted: root.startForceTrial("dummy_limit_pilot", "",
+                                         dummyLimitPilot.checked ? 1 : dummyLimitFirst.value,
+                                         dummyLimitLevel.currentText,
+                                         dummyLimitPilot.checked)
+    }
+
+    Dialog {
         id: trialDialog
         anchors.centerIn: parent
         width: 360
@@ -1305,6 +1339,12 @@ Rectangle {
                         Layout.preferredWidth: 112
                         Layout.preferredHeight: 30
                         onClicked: trialDialog.open()
+                    }
+                    Button {
+                        visible: forceTrialMode
+                        text: "假人限力测试"
+                        Layout.preferredHeight: 30
+                        onClicked: dummyLimitDialog.open()
                     }
 
                     Button {

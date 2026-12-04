@@ -1,0 +1,39 @@
+{
+  "methods": [
+    "linear",
+    "trough",
+    "bounded_joint"
+  ],
+  "phase_shift_limit": 0.12,
+  "phase_samples": 81,
+  "selected": {
+    "DF": "bounded_joint",
+    "S": "whole_stroke",
+    "R": "bounded_joint"
+  },
+  "related_actions": {
+    "DF02": "DF02_DF04",
+    "DF04": "DF02_DF04",
+    "DF05": "DF05_DF07",
+    "DF07": "DF05_DF07",
+    "R01": "R01_R08",
+    "R08": "R01_R08",
+    "R02": "R02_R09",
+    "R09": "R02_R09",
+    "R03": "R03_R10",
+    "R10": "R03_R10",
+    "R06": "R06_R07",
+    "R07": "R06_R07"
+  },
+  "inputs_sha256": {
+    "DF_多通道动作.csv": "93a32381ad2117505c086518c5ba814f86886e6ff465e251fadc223cade1fa48",
+    "S_多通道动作.csv": "ca6dc42368f4973bff8f0f6e073a733c56981ce9db89ca0c69a9a16a84b5770d",
+    "R_多通道动作.csv": "99df8d55050a485193fd8b2c4a18ac530fb190f1378f15682a222062859adca5"
+  },
+  "software_sha256": {
+    "run_cycle_sync.py": "c3f7a95ecda67f406ae65e980d2343607d48db6f488b75d70e500979334ad1b9",
+    "run_curated_forecast.py": "1dfb6c44ddda9c6fbf1da60c7cf1abf183847b91b862a588bc6ee53c243c61f6",
+    "run_cycle_alignment.py": "3b614291c1f42e1a3d43723210b974ee186591935f62310fde68cac90aa4e6a7",
+    "run_multichannel_pilot.py": "fd8143788ba8d254b91f40df572f91226293c70f150550950d5d94bb349e494c"
+  }
+}

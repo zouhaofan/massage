@@ -1,0 +1,13 @@
+{
+  "evaluated_at": "2026-09-10T18:00:59.696698+00:00",
+  "fit_frozen_at": "2026-09-10T17:58:56.588797+00:00",
+  "test_ids": [
+    "D04",
+    "D11",
+    "D20"
+  ],
+  "test_data_sha256": "96c54c33a2655d7c5ac885d329ee44f7d76de0dbbb718a1190cf51fe917afdb7",
+  "prior_files_unchanged": 686,
+  "new_blind_test": false,
+  "hardware": false
+}

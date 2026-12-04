@@ -1,0 +1,27 @@
+{
+  "base_given": "median of the whole held-out loaded section, used as known condition only",
+  "base_early": "median of the early loaded prefix",
+  "prefix_s": {
+    "DF": 0.8,
+    "S": 0.75,
+    "R": 1.5
+  },
+  "minimum_contact_base_N": 2.0,
+  "methods": [
+    "absolute_mean",
+    "base_plus_delta_N",
+    "relative_to_base"
+  ],
+  "offline_phase_method": "fold-local bounded shared warp for DF/R, whole stroke for S",
+  "fitted_input": "curated processed input; repaired samples retained",
+  "inputs_sha256": {
+    "DF_多通道动作.csv": "93a32381ad2117505c086518c5ba814f86886e6ff465e251fadc223cade1fa48",
+    "S_多通道动作.csv": "ca6dc42368f4973bff8f0f6e073a733c56981ce9db89ca0c69a9a16a84b5770d",
+    "R_多通道动作.csv": "99df8d55050a485193fd8b2c4a18ac530fb190f1378f15682a222062859adca5"
+  },
+  "software_sha256": {
+    "run_load_normalization.py": "c0a82e8c547215d4a4b64ae417640ab26c4784eb119b347e4971b90fa4418e40",
+    "run_cycle_sync.py": "c3f7a95ecda67f406ae65e980d2343607d48db6f488b75d70e500979334ad1b9",
+    "run_multichannel_pilot.py": "fd8143788ba8d254b91f40df572f91226293c70f150550950d5d94bb349e494c"
+  }
+}

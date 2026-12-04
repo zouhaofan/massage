@@ -7,6 +7,7 @@ import json
 import math
 import statistics
 from collections import Counter
+from itertools import groupby
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -32,6 +33,8 @@ LIMIT_FIELDS = (
     "实际触发力/N", "停稳前峰值/N", "触发偏差/N", "判定", "证据文件", "备注",
 )
 NORMAL_LIMIT_CODES = {-2201, -2301, -2401}
+SHORT_WINDOW_SAMPLES = 13
+SHORT_WINDOW_MAX_GAP_S = 1.5 / 125
 
 
 def save_csv(path, fields, rows):
@@ -58,7 +61,9 @@ def read_samples(path):
             limit = float(sample["normal_limit_n"])
             if not all(map(math.isfinite, (press, target, limit))):
                 raise ValueError("非有限力值")
-            yield sample["phase"], sample["source"], press, target, limit, int(sample["protection_code"])
+            segment = sample.get("point_index"), sample.get("repeat_index")
+            yield (sample["phase"], sample["source"], press, target, limit,
+                   int(sample["protection_code"]), segment, sample.get("elapsed_s"))
 
 
 def judgment(value, limit):
@@ -69,6 +74,41 @@ def judgment(value, limit):
 
 def formatted(value):
     return round(value, 4) if value is not None else ""
+
+
+def short_window_fluctuation(observations):
+    worst_segment = None
+    segment_count = 0
+    for (phase, source, segment), samples in groupby(
+        observations, key=lambda sample: (sample[0], sample[1], sample[6])
+    ):
+        if phase != "split_sweep" or source != "servo_read":
+            continue
+        if any(index in (None, "") for index in segment):
+            return None, segment_count
+        samples = list(samples)
+        values = [sample[2] for sample in samples]
+        try:
+            times = [float(sample[7]) for sample in samples]
+        except (ValueError, TypeError):
+            return None, segment_count
+        continuous = [0 < end - start <= SHORT_WINDOW_MAX_GAP_S
+                      for start, end in zip(times, times[1:])]
+        best_window = None
+        # A short window belongs to a single continuous sweep segment.
+        for start in range(len(values) - SHORT_WINDOW_SAMPLES + 1):
+            end = start + SHORT_WINDOW_SAMPLES
+            if not all(continuous[start:end - 1]):
+                continue
+            window = values[start:end]
+            mean = statistics.fmean(window)
+            deviation = max(abs(value - mean) for value in window)
+            best_window = deviation if best_window is None else min(best_window, deviation)
+        if best_window is None:
+            return None, segment_count
+        worst_segment = best_window if worst_segment is None else max(worst_segment, best_window)
+        segment_count += 1
+    return worst_segment, segment_count
 
 
 def summarize_trial(row, directory, manifest, args):
@@ -96,7 +136,6 @@ def summarize_trial(row, directory, manifest, args):
         notes.append("稳态样本不足")
     complete = status.get("status") == "completed"
     any_protection = any(sample[5] != 0 for sample in raw)
-    valid = complete and not notes and not any_protection
     mean = statistics.fmean(sample[2] for sample in stable) if len(stable) >= 2 else None
     mae_set = stable if args.mae_window == "stable" else observations
     mae = (
@@ -104,11 +143,20 @@ def summarize_trial(row, directory, manifest, args):
         if args.mae_window and mae_set else None
     )
     fluctuation = None
-    if mean is not None and args.fluctuation:
+    fluctuation_detail = []
+    if args.fluctuation == "short-window":
+        if action in {"dian_jin", "fen_jin"}:
+            fluctuation, segment_count = short_window_fluctuation(observations)
+            if fluctuation is None:
+                fluctuation_detail.append("连续保压拨动段缺少可计算的短窗口")
+            else:
+                fluctuation_detail.append(f"短窗约96 ms（13样本），共{segment_count}段")
+    elif mean is not None and args.fluctuation:
         if args.fluctuation == "peak-to-peak":
             fluctuation = max(sample[2] for sample in stable) - min(sample[2] for sample in stable)
         else:
             fluctuation = max(abs(sample[2] - mean) for sample in stable)
+    valid = complete and not notes and not any_protection
     mae_judgment = judgment(mae, args.mae_limit) if valid else ""
     fluctuation_judgment = judgment(fluctuation, args.fluctuation_limit) if valid else ""
     if trigger is not None:
@@ -138,7 +186,7 @@ def summarize_trial(row, directory, manifest, args):
         "MAE判定": mae_judgment, "波动判定": fluctuation_judgment, "真人试次结果": outcome,
         "试次状态": status.get("status", "缺少结束记录"),
         "有效样本数": len(observations), "稳态样本数": len(stable),
-        "执行编号": manifest["execution_id"], "备注": "；".join(notes),
+        "执行编号": manifest["execution_id"], "备注": "；".join(notes + fluctuation_detail),
     })
     return row
 
@@ -195,7 +243,7 @@ def main():
     parser.add_argument("--data", type=Path, default=ROOT / "力控原始数据")
     parser.add_argument("--output", type=Path, default=ROOT / "力控汇总")
     parser.add_argument("--mae-window", choices=("stable", "all-recorded"))
-    parser.add_argument("--fluctuation", choices=("peak-to-peak", "max-from-mean"))
+    parser.add_argument("--fluctuation", choices=("peak-to-peak", "max-from-mean", "short-window"))
     parser.add_argument("--mae-limit", type=float)
     parser.add_argument("--fluctuation-limit", type=float)
     args = parser.parse_args()

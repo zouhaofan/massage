@@ -45,7 +45,7 @@ class PoseSelection:
 
 
 class RealSenseReader:
-    def __init__(self, width: int, height: int, fps: int, align_depth: bool = True):
+    def __init__(self, width: int, height: int, fps: int, align_depth: bool = True, *, adaptive_exposure=False):
         self.width = int(width)
         self.height = int(height)
         self.fps = int(fps)
@@ -55,6 +55,8 @@ class RealSenseReader:
         self.rs = None
         self.depth_scale = 0.001
         self.color_intrinsics = None
+        self.adaptive_exposure = adaptive_exposure
+        self.depth_exposure = None
 
     def start(self):
         try:
@@ -71,6 +73,10 @@ class RealSenseReader:
         self.depth_scale = float(profile.get_device().first_depth_sensor().get_depth_scale())
         self.color_intrinsics = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
         self.align = rs.align(rs.stream.color) if self.align_depth else None
+        if self.adaptive_exposure:
+            from depth_exposure import DepthExposure
+
+            self.depth_exposure = DepthExposure.from_profile(profile)
         print(
             f"[RealSense] D435i 已启动 color/depth={self.width}x{self.height}@{self.fps}, "
             f"depth_scale={self.depth_scale:.6f}, align_depth={'on' if self.align_depth else 'off'}"
@@ -78,9 +84,29 @@ class RealSenseReader:
 
     def stop(self):
         if self.pipeline is not None:
-            self.pipeline.stop()
-            self.pipeline = None
+            try:
+                if self.depth_exposure is not None:
+                    self.depth_exposure.restore()
+            finally:
+                self.pipeline.stop()
+                self.pipeline = None
+                self.depth_exposure = None
             print("[RealSense] 已关闭")
+
+    def meter_thigh(self, selection, line_pixels=(), depths=()):
+        exposure = self.depth_exposure
+        if exposure is None:
+            return False
+        now = time.monotonic()
+        if not selection.valid:
+            exposure.target_lost(now)
+        else:
+            points = [(x, y) for x, y in line_pixels if 0 <= x < self.width and 0 <= y < self.height]
+            if len(points) < 2:
+                hip, knee, _, _ = keypoint_indices(selection.side)
+                points = selection.keypoints[[hip, knee], :2]
+            exposure.update(points, [*depths, selection.mean_depth_m], now)
+        return exposure.settling(now)
 
     def get_frame(self) -> Tuple[np.ndarray, Optional[np.ndarray], float]:
         if self.pipeline is None:

@@ -1,0 +1,31 @@
+test_invalid_metric_not_zero_filled (__main__.RetuneTests.test_invalid_metric_not_zero_filled) ... ok
+test_kernel_gradient_and_removed_terms (__main__.RetuneTests.test_kernel_gradient_and_removed_terms) ... ok
+test_kernel_matches_old_zero_weight_solver (__main__.RetuneTests.test_kernel_matches_old_zero_weight_solver) ... ok
+test_rule_uses_mean_record_metrics (__main__.RetuneTests.test_rule_uses_mean_record_metrics) ... ok
+test_gradient (two_module_fsr.TwoModuleTests.test_gradient) ... ok
+test_matches_old_zero_weight (two_module_fsr.TwoModuleTests.test_matches_old_zero_weight) ... ok
+test_no_target_mutation (two_module_fsr.TwoModuleTests.test_no_target_mutation) ... ok
+test_wave_functions_never_called (two_module_fsr.TwoModuleTests.test_wave_functions_never_called) ... ok
+test_both_eventless_undefined (recompute_unified_metrics.MetricTest.test_both_eventless_undefined) ... ok
+test_constant_correlation_undefined (recompute_unified_metrics.MetricTest.test_constant_correlation_undefined) ... ok
+test_identity (recompute_unified_metrics.MetricTest.test_identity) ... ok
+test_invalid_data (recompute_unified_metrics.MetricTest.test_invalid_data) ... ok
+test_middle_window (recompute_unified_metrics.MetricTest.test_middle_window) ... ok
+test_offset_is_not_hidden_by_correlation (recompute_unified_metrics.MetricTest.test_offset_is_not_hidden_by_correlation) ... ok
+test_full_loss_gradient (test_four_method.FourMethodTest.test_full_loss_gradient) ... ok
+test_ode_state_and_velocity (test_four_method.FourMethodTest.test_ode_state_and_velocity) ... ok
+test_original_position_operator (test_four_method.FourMethodTest.test_original_position_operator) ... ok
+test_output_jacobian (test_four_method.FourMethodTest.test_output_jacobian) ... ok
+test_against_exhaustive_matching (test_extrema_metrics.ExtremaMetricTest.test_against_exhaustive_matching) ... ok
+test_detector_preserves_previous_thresholds (test_extrema_metrics.ExtremaMetricTest.test_detector_preserves_previous_thresholds) ... ok
+test_empty_matching_is_not_zero_error (test_extrema_metrics.ExtremaMetricTest.test_empty_matching_is_not_zero_error) ... ok
+test_example_amplitude_mae (test_extrema_metrics.ExtremaMetricTest.test_example_amplitude_mae) ... ok
+test_global_matching_not_greedy_nearest (test_extrema_metrics.ExtremaMetricTest.test_global_matching_not_greedy_nearest) ... ok
+test_missing_and_extra_not_ignored (test_extrema_metrics.ExtremaMetricTest.test_missing_and_extra_not_ignored) ... ok
+test_plateau_and_endpoints (test_extrema_metrics.ExtremaMetricTest.test_plateau_and_endpoints) ... ok
+test_types_tolerance_and_force_independence (test_extrema_metrics.ExtremaMetricTest.test_types_tolerance_and_force_independence) ... ok
+
+----------------------------------------------------------------------
+Ran 26 tests in 9.906s
+
+OK
